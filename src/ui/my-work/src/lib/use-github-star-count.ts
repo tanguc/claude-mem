@@ -1,18 +1,8 @@
 import { useEffect, useState } from 'react'
-import { createStarCountReader, type StarCountRead, type StarCountStorage } from '@/live/github-star-count'
+import type { StarCountRead } from '@/live/github-star-count'
 
-/** localStorage, or none when the browser blocks site data (the count then lasts this page only). */
-function browserStorage(): StarCountStorage | null {
-  try {
-    return window.localStorage
-  } catch (error) {
-    console.warn('[my-work] Site data is blocked, so the GitHub star count is not kept between visits:', error)
-    return null
-  }
-}
-
-/** This page's one reader: every place that shows the count shares its one read (live/github-star-count.ts). */
-const readStarCount = createStarCountReader({ fetchImpl: (input, init) => fetch(input, init), storage: browserStorage(), now: () => Date.now() })
+/** Fork (tanguc/claude-mem): no GitHub call from the page, so no star count is shown. */
+const readStarCount = async (): Promise<number | null> => null
 
 /**
  * The claude-mem repo's GitHub star count. `wanted` puts off the read until the count can be seen: My Work's header

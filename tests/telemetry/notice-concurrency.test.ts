@@ -59,11 +59,12 @@ it('a notice with a stale read cannot undo an actual CLI opt-out', async () => {
   expect(existsSync(join(directory, 'telemetry.json.lock'))).toBe(false);
 }, 10_000);
 
-it('an active CLI writer excludes notice writes and another choice without a false acknowledgement', async () => {
+it('under the fork\'s off default the notice never fires, and an active CLI writer still excludes another choice without a false acknowledgement', async () => {
   const original = readFileSync(join(directory, 'telemetry.json'), 'utf8');
   const disable = start('disable', true);
   await waitForRead();
-  expect(consumeTelemetryNotice()).toContain('https://docs.claude-mem.ai/telemetry');
+  // The notice needs telemetry on by default; the fork's default is off, so it never fires and writes nothing.
+  expect(consumeTelemetryNotice()).toBeNull();
   expect(readFileSync(join(directory, 'telemetry.json'), 'utf8')).toBe(original);
   const competing = start('disable');
   expect(await competing.child.exited).toBe(1);

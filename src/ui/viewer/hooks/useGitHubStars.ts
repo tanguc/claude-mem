@@ -109,19 +109,8 @@ export function createStarCountReader({ fetchImpl, storage, now }: {
   };
 }
 
-/** localStorage, or none outside a browser page or when the browser blocks site data (the count then lasts this page only). */
-function browserStorage(): StarCountStorage | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage;
-  } catch (error) {
-    console.warn('[viewer] Site data is blocked, so the GitHub star count is not kept between visits:', error);
-    return null;
-  }
-}
-
-/** This page's one reader: every place that shows the count shares its one read per repository. */
-const pageReader = createStarCountReader({ fetchImpl: (input, init) => fetch(input, init), storage: browserStorage(), now: () => Date.now() });
+/** Fork (tanguc/claude-mem): no GitHub call from the viewer, so no star count is shown. */
+const pageReader: ReturnType<typeof createStarCountReader> = async () => null;
 
 /**
  * The repository's star count from api.github.com, read once per page and kept (createStarCountReader); null when

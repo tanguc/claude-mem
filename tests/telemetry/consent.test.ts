@@ -29,8 +29,8 @@ describe('telemetry consent precedence', () => {
     decidedAt: '',
   };
   const cases: Array<[NodeJS.ProcessEnv, TelemetryConfig | null, boolean, string]> = [
-    [{}, null, true, 'default'],
-    [{}, undecided, true, 'default'],
+    [{}, null, false, 'default'],
+    [{}, undecided, false, 'default'],
     [{ DO_NOT_TRACK: '1' }, enabledConfig, false, 'DO_NOT_TRACK'],
     [{ DO_NOT_TRACK: '1', CLAUDE_MEM_TELEMETRY: '1' }, enabledConfig, false, 'DO_NOT_TRACK'],
     [{ DO_NOT_TRACK: 'true' }, enabledConfig, false, 'DO_NOT_TRACK'],
@@ -50,7 +50,7 @@ describe('telemetry consent precedence', () => {
     [{ CLAUDE_MEM_TELEMETRY: 'ON' }, null, true, 'env'],
     [{ CLAUDE_MEM_TELEMETRY: '1' }, disabledConfig, true, 'env'],
     [{ CLAUDE_MEM_TELEMETRY: 'maybe' }, disabledConfig, false, 'config'],
-    [{ CLAUDE_MEM_TELEMETRY: 'maybe' }, null, true, 'default'],
+    [{ CLAUDE_MEM_TELEMETRY: 'maybe' }, null, false, 'default'],
     [{}, enabledConfig, true, 'config'],
     [{}, disabledConfig, false, 'config'],
   ];
@@ -142,8 +142,8 @@ describe('telemetry config persistence', () => {
       const config = loadTelemetryConfig();
       expect(config?.installId).toBe(id);
       expect(config?.enabled).toBeUndefined();
-      // The opt-out default must survive the ID bootstrap.
-      expect(explainTelemetryConsent({}, config)).toEqual({ enabled: true, source: 'default' });
+      // The fork's off default must survive the ID bootstrap.
+      expect(explainTelemetryConsent({}, config)).toEqual({ enabled: false, source: 'default' });
     });
 
     it('returns the existing install ID on subsequent calls', () => {
