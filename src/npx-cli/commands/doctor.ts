@@ -56,6 +56,11 @@ import { findOrphanedChromaRoots, readProcessTablePosix } from '../../supervisor
 import { isPidAlive } from '../../supervisor/process-registry.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import {
+  describeObserverFallbackEntry,
+  parseObserverFallbacks,
+  resolveObserverFallbackKey,
+} from '../../shared/observer-fallbacks.js';
 import { SNAPSHOT_FILE_PATTERN } from '../../services/backup/snapshot-files.js';
 import { checkWindowsGitBash } from '../utils/windows-git-bash-preflight.js';
 import {
@@ -193,6 +198,8 @@ function describeChromaExit(lastExit: NonNullable<ChromaCrashState['lastExit']>)
 export interface WorkerDoctorHealth {
   chroma?: unknown;
   dependencies?: WorkerDependencyHealthPayload;
+  /** The fallback chain as the worker walks it now (provider-dispatch's describeObserverChain). */
+  observerChain?: unknown;
 }
 
 /**
@@ -328,11 +335,12 @@ export async function workerDoctorHealthChecks(
   codexDetected: boolean = false,
   codexOnPath: boolean = false,
   codexPath?: string | null,
-): Promise<{ chroma: CheckResult[]; dependencies: CheckResult[] }> {
+): Promise<{ chroma: CheckResult[]; dependencies: CheckResult[]; observerChain: unknown }> {
   const health = await fetchWorkerDoctorHealth(workerUrl);
   return {
     chroma: chromaChecksFromDoctorHealth(health),
     dependencies: dependencyChecksFromDoctorHealth(health, codexDetected, codexOnPath, codexPath),
+    observerChain: health?.observerChain ?? null,
   };
 }
 
@@ -980,6 +988,39 @@ export interface OpenAICompatCheckStatus {
   model?: string;
 }
 
+/**
+ * CLAUDE_MEM_OBSERVER_FALLBACKS: whether it parses (a malformed chain is
+ * ignored as a whole, so it warns), each entry with where its key comes from
+ * (never the key, never the base URL), and, when the worker answered, the hop
+ * serving now and why each one above it was passed over.
+ */
+export function observerFallbackChainCheck(raw: unknown, workerChain: unknown = null, env: NodeJS.ProcessEnv = process.env): CheckResult | null {
+  const name = 'Observer fallbacks';
+  const parsed = parseObserverFallbacks(raw);
+  if (!parsed.ok) {
+    return { name, status: 'warn', detail: `${parsed.error}; CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER applies instead`, required: false };
+  }
+  if (parsed.entries.length === 0) return null;
+  const lines = parsed.entries.map((entry, index) => `${index + 1}. ${describeObserverFallbackEntry(entry, env)}`);
+  const keyless = parsed.entries.filter(entry => entry.kind === 'endpoint'
+    && entry.key.source !== 'none' && !resolveObserverFallbackKey(entry, env).ok);
+  const chain = workerChain as { primary?: unknown; serving?: unknown; skipped?: unknown } | null;
+  if (chain && typeof chain === 'object' && typeof chain.primary === 'string') {
+    const skipped = Array.isArray(chain.skipped)
+      ? chain.skipped.filter((skip): skip is { name: string; reason: string } =>
+        typeof skip?.name === 'string' && typeof skip?.reason === 'string')
+      : [];
+    const serving = typeof chain.serving === 'string' ? `"${chain.serving}" is serving` : 'no hop can serve';
+    lines.push(`now: ${serving} (primary ${chain.primary})${skipped.length ? `; skipped ${skipped.map(skip => `${skip.name} (${skip.reason})`).join(', ')}` : ''}`);
+  }
+  return {
+    name,
+    status: keyless.length > 0 ? 'warn' : 'ok',
+    detail: `${parsed.entries.length} after the primary, in order:\n${lines.join('\n')}`,
+    required: false,
+  };
+}
+
 export interface ObserverProviderCheckOptions {
   provider?: string;
   claudeDetected: boolean;
@@ -1349,6 +1390,7 @@ export async function runDoctorCommand(): Promise<void> {
   let workerDetail = '';
   let chromaChecks: CheckResult[] = [];
   let dependencyChecks: CheckResult[] = [];
+  let workerObserverChain: unknown = null;
   try {
     const workerUrl = getWorkerBaseUrl({ readOnly: true });
     workerDetail = `no response at ${workerUrl} — start with \`npx claude-mem start\``;
@@ -1360,6 +1402,7 @@ export async function runDoctorCommand(): Promise<void> {
     const doctorChecks = await workerDoctorHealthChecks(worker.workerUrl, codexAvailable, codexOnPath, codexPath);
     chromaChecks = doctorChecks.chroma;
     dependencyChecks = doctorChecks.dependencies;
+    workerObserverChain = doctorChecks.observerChain;
   } catch (error: unknown) {
     if (error instanceof InvalidWorkerUrlError) workerDetail = error.message;
     // otherwise leave as fail
@@ -1416,6 +1459,9 @@ export async function runDoctorCommand(): Promise<void> {
       model: compatModel,
     },
   }));
+
+  const fallbacksCheck = observerFallbackChainCheck(doctorSettings.CLAUDE_MEM_OBSERVER_FALLBACKS, workerObserverChain);
+  if (fallbacksCheck) checks.push(fallbacksCheck);
 
   // 5c. Claude Code version: the exec-form hooks need `args` support.
   checks.push(claudeCodeVersionCheck(detectedClaudeCode));

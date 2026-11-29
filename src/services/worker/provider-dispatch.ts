@@ -23,6 +23,17 @@
  * and is not itself held. Once the window elapses the primary is re-probed and
  * takes the work back. 'off' leaves dispatch waiting on the primary. The
  * cmem-gateway branch keeps its own marker and runs first, untouched.
+ *
+ * Fallback chain (CLAUDE_MEM_OBSERVER_FALLBACKS, src/shared/observer-fallbacks.ts):
+ * when set and valid it replaces the single fallback. The route is the primary,
+ * then each entry top to bottom; work goes to the first hop that can serve and
+ * whose breaker does not hold. Every hop has its own breaker key (an endpoint
+ * entry `chain:<name>`, a built-in entry its provider), so a held hop's window
+ * elapsing re-probes it through the same single probe claim, and it takes the
+ * work back from every hop below it. Unlike the single fallback, the chain
+ * routes around a refused credential (an 'auth' breaker) too: the next hop has
+ * its own credential. The cmem-gateway branch and the Claude credential
+ * stand-in (CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD) still run first.
  */
 
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
@@ -48,12 +59,22 @@ import { isCodexSelected } from './CodexProvider.js';
 import { isClassified, type ClassifiedProviderError } from './provider-errors.js';
 import { canClaudeServeAsFallback, claudeQuotaStandIn } from '../../shared/claude-fallback-readiness.js';
 import {
+  OBSERVER_FALLBACKS_SETTING,
+  observerFallbackBreakerKey,
+  parseObserverFallbacks,
+  resolveObserverFallbackKey,
+  runBreakerKey,
+  type ObserverFallbackEntry,
+} from '../../shared/observer-fallbacks.js';
+import { recordObserverChainState, type ObserverChainSkip, type ObserverChainState } from '../../shared/observer-health.js';
+import {
   cooldownAppliesToCurrentAccount,
   getQuotaCooldown,
   isQuotaCooldownActive,
   isQuotaCooldownHolding,
   recordQuotaExhausted,
   releaseQuotaProbe,
+  resolveQuotaCooldownMs,
   setQuotaFallbackResolver,
   setUnservableProviderRouter,
   tryAdmitCmemGatewayProbe,
@@ -112,6 +133,11 @@ export interface ProviderSelection {
   fallbackFrom?: SelectableProvider | null;
   /** The gateway is capped and this machine has no authorized, available fallback. */
   capBlocked?: boolean;
+  /**
+   * The CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry this run goes to (its
+   * name), with `provider` 'openai-compatible'. Present only on such a route.
+   */
+  chainEntry?: string | null;
 }
 
 /** What CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER may name. */
@@ -198,15 +224,32 @@ function isHeldForQuota(provider: SelectableProvider, nowMs: number): boolean {
  * primary is re-probed once and takes the work back when it answers.
  */
 export function routeAroundUnservableProvider(
-  provider: SelectableProvider,
+  /** The run's breaker key: its provider, or `chain:<name>` for a chain endpoint run. */
+  provider: QuotaProvider,
   message: string,
   window: 'unavailable' | 'rate_limit',
   profile?: string,
-): QuotaFallbackProvider | null {
+  /** The run's session, so the fallback chain is walked from that session's primary. */
+  route?: RouteContext,
+): QuotaProvider | null {
+  const chain = readObserverFallbacks();
+  if (chain !== null) {
+    const primary = primaryFor(route?.platformSource, route?.sessionModel);
+    const target = chainTargetAround(provider, primary, chain, Date.now(), route?.sessionModel);
+    if (target === null) return null;
+    recordQuotaExhausted(provider, message, window, undefined, profile);
+    return target.key;
+  }
   const fallback = quotaFallbackTarget(provider);
   if (fallback === null) return null;
   recordQuotaExhausted(provider, message, window, undefined, profile);
   return fallback;
+}
+
+/** The session a routing decision is made for (per-source primaries, the session's model). */
+export interface RouteContext {
+  platformSource?: string;
+  sessionModel?: string;
 }
 
 /**
@@ -223,6 +266,13 @@ export function quotaFallbackTarget(
   nowMs: number = Date.now(),
   sessionModel?: string,
 ): QuotaFallbackProvider | null {
+  const chain = readObserverFallbacks();
+  if (chain !== null) {
+    // Read without a session: a provider's route starts from that provider, a
+    // chain endpoint's from the global primary.
+    const routeStart = chainEntryOfKey(primary) || primary === 'cmem-gateway' ? globalPrimary(sessionModel) : primary as SelectableProvider;
+    return chainTargetAround(primary, routeStart, chain, nowMs, sessionModel)?.provider ?? null;
+  }
   const fallback = readQuotaFallbackProvider();
   if (fallback === null || fallback === primary) return null;
   if (!isFallbackAvailable(fallback, sessionModel)) return null;
@@ -233,6 +283,8 @@ export function quotaFallbackTarget(
 interface RoutedProvider {
   provider: SelectableProvider;
   fallbackFrom: SelectableProvider | null;
+  /** The chain endpoint entry the route runs on, when it runs on one. */
+  chainEntry?: string | null;
 }
 
 /**
@@ -246,6 +298,8 @@ interface RoutedProvider {
  * next in line, once both credentials are held.
  */
 function applyQuotaFallback(primary: SelectableProvider, nowMs: number = Date.now(), sessionModel?: string): RoutedProvider {
+  const chain = readObserverFallbacks();
+  if (chain !== null) return walkChain(primary, chain, nowMs, sessionModel).routed;
   if (!isHeldForQuota(primary, nowMs)) return { provider: primary, fallbackFrom: null };
   if (primary === 'claude' && claudeQuotaStandIn() !== null) return { provider: primary, fallbackFrom: null };
   const fallback = quotaFallbackTarget(primary, nowMs, sessionModel);
@@ -324,6 +378,8 @@ function noteQuotaFallbackTransition(primary: SelectableProvider, routed: Routed
  */
 function selectWithQuotaFallback(primary: SelectableProvider, sessionModel?: string): ProviderSelection {
   const nowMs = Date.now();
+  const chain = readObserverFallbacks();
+  if (chain !== null) return selectWithChain(primary, chain, nowMs, sessionModel);
   let routed = applyQuotaFallback(primary, nowMs, sessionModel);
   let gatewayProbeClaimId: number | null = null;
   // A refusing gateway past its window is re-probed by exactly one caller,
@@ -345,6 +401,239 @@ function selectWithQuotaFallback(primary: SelectableProvider, sessionModel?: str
 /** Test seam: forget the last logged quota-fallback state. */
 export function resetQuotaFallbackStateForTesting(): void {
   quotaFallbackStates.clear();
+  chainStates.clear();
+  warnedObserverFallbacks = null;
+}
+
+// ---------------------------------------------------------------------------
+// The fallback chain (CLAUDE_MEM_OBSERVER_FALLBACKS)
+
+/** The last malformed chain logged, so a bad setting warns once, not on every generator start. */
+let warnedObserverFallbacks: string | null = null;
+
+/**
+ * The configured chain, or null when it is unset, empty, or malformed. A
+ * malformed chain is ignored as a whole, with one warning, and dispatch then
+ * runs as if it were unset: CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER applies again.
+ */
+export function readObserverFallbacks(): readonly ObserverFallbackEntry[] | null {
+  const raw = SettingsDefaultsManager.loadFromFile(paths.settings())[OBSERVER_FALLBACKS_SETTING] as unknown;
+  const parsed = parseObserverFallbacks(raw);
+  if (parsed.ok) return parsed.entries.length > 0 ? parsed.entries : null;
+  // The raw value is only the dedupe key; it can hold keys, so it is never logged.
+  const seen = typeof raw === 'string' ? raw : JSON.stringify(raw);
+  if (warnedObserverFallbacks !== seen) {
+    warnedObserverFallbacks = seen;
+    logger.warn('SESSION', `${parsed.error}. Dispatch runs as if it were unset (CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER applies)`);
+  }
+  return null;
+}
+
+/** One place work may go: the primary, or a chain entry. */
+interface ChainHop {
+  /** Its breaker's quota-cooldown key. */
+  key: QuotaProvider;
+  provider: SelectableProvider;
+  /** How logs and observer-health name it: the entry's name, or the primary's provider. */
+  name: string;
+  /** The entry, or null for the primary. */
+  entry: ObserverFallbackEntry | null;
+}
+
+function chainEntryOfKey(key: QuotaProvider): boolean {
+  return key.startsWith('chain:');
+}
+
+/**
+ * The route for `primary`: the primary, then each entry in order. A built-in
+ * entry naming the primary's own provider is the primary (one breaker, one
+ * account), so it is not a second hop.
+ */
+function chainHops(primary: SelectableProvider, entries: readonly ObserverFallbackEntry[]): ChainHop[] {
+  const hops: ChainHop[] = [{ key: primary, provider: primary, name: primary, entry: null }];
+  for (const entry of entries) {
+    const key = observerFallbackBreakerKey(entry);
+    if (hops.some(hop => hop.key === key)) continue;
+    hops.push({ key, provider: entry.kind === 'endpoint' ? 'openai-compatible' : entry.provider, name: entry.name, entry });
+  }
+  return hops;
+}
+
+/** Why `hop` is withheld right now, or null when its breaker admits work. */
+function chainHopHold(hop: ChainHop, nowMs: number): string | null {
+  if (!isQuotaCooldownHolding(hop.key, nowMs)) return null;
+  const state = getQuotaCooldown(hop.key);
+  const cause = state?.cause === 'auth' ? 'auth' : state?.window ?? 'quota';
+  const inWindow = state !== null && nowMs - state.armedAtMs < resolveQuotaCooldownMs(state.window);
+  return inWindow ? `held: ${cause}` : `held: ${cause}, re-probe in flight`;
+}
+
+/**
+ * Why `hop` cannot take work at all, or null when it can. The primary is
+ * configured by definition (primaryFor). A built-in entry is asked exactly as
+ * the single fallback is (isFallbackAvailable). An endpoint entry needs only
+ * its key, when it names a key source: the parse already checked the rest.
+ */
+function chainHopUnavailable(hop: ChainHop, sessionModel?: string): string | null {
+  if (hop.entry === null) return null;
+  if (hop.entry.kind === 'endpoint') {
+    const key = resolveObserverFallbackKey(hop.entry);
+    return key.ok ? null : `unavailable: ${key.error}`;
+  }
+  return isFallbackAvailable(hop.provider, sessionModel) ? null : 'unavailable: not configured, not signed in, or refusing';
+}
+
+interface ChainWalk {
+  routed: RoutedProvider;
+  /** The hop serving, or null when none can (the primary is returned and admission withholds it). */
+  hop: ChainHop | null;
+  /** Every hop passed over before it, and why. */
+  skipped: ObserverChainSkip[];
+}
+
+function routedOnHop(primary: SelectableProvider, hop: ChainHop): RoutedProvider {
+  if (hop.entry === null) return { provider: primary, fallbackFrom: null };
+  return {
+    provider: hop.provider,
+    fallbackFrom: primary,
+    ...(hop.entry.kind === 'endpoint' ? { chainEntry: hop.entry.name } : {}),
+  };
+}
+
+/**
+ * Walk the chain for `primary`: the first hop that can serve and is not held.
+ * A Claude primary held for quota whose other credential can take the work
+ * (claudeQuotaStandIn) stays on Claude, as without a chain. `passOver` names
+ * hops to skip for this call only (a cmem gateway entry whose re-probe another
+ * caller holds).
+ */
+function walkChain(
+  primary: SelectableProvider,
+  entries: readonly ObserverFallbackEntry[],
+  nowMs: number,
+  sessionModel?: string,
+  passOver: ReadonlyMap<QuotaProvider, string> = new Map(),
+): ChainWalk {
+  const skipped: ObserverChainSkip[] = [];
+  for (const hop of chainHops(primary, entries)) {
+    const passed = passOver.get(hop.key);
+    if (passed) {
+      skipped.push({ name: hop.name, reason: passed });
+      continue;
+    }
+    const hold = chainHopHold(hop, nowMs);
+    if (hold !== null) {
+      if (hop.entry === null && primary === 'claude' && claudeQuotaStandIn() !== null) {
+        return { routed: { provider: primary, fallbackFrom: null }, hop, skipped };
+      }
+      skipped.push({ name: hop.name, reason: hold });
+      continue;
+    }
+    const unavailable = chainHopUnavailable(hop, sessionModel);
+    if (unavailable !== null) {
+      skipped.push({ name: hop.name, reason: unavailable });
+      continue;
+    }
+    return { routed: routedOnHop(primary, hop), hop, skipped };
+  }
+  return { routed: { provider: primary, fallbackFrom: null }, hop: null, skipped };
+}
+
+/**
+ * Where work for `primary`'s route goes while the hop keyed `key` is held: the
+ * first other hop, in chain order, that can serve and is not held. The
+ * primary is included, so a recovered primary takes the work from a failing
+ * entry. Read-only, like quotaFallbackTarget.
+ */
+function chainTargetAround(
+  key: QuotaProvider,
+  primary: SelectableProvider,
+  entries: readonly ObserverFallbackEntry[],
+  nowMs: number,
+  sessionModel?: string,
+): ChainHop | null {
+  for (const hop of chainHops(primary, entries)) {
+    if (hop.key === key) continue;
+    if (chainHopHold(hop, nowMs) !== null) continue;
+    if (chainHopUnavailable(hop, sessionModel) !== null) continue;
+    return hop;
+  }
+  return null;
+}
+
+function selectionOf(routed: RoutedProvider, gatewayProbeClaimId: number | null): ProviderSelection {
+  if (routed.fallbackFrom === null) return { provider: routed.provider, gatewayProbeClaimId };
+  return {
+    provider: routed.provider,
+    gatewayProbeClaimId,
+    fallbackFrom: routed.fallbackFrom,
+    ...(routed.chainEntry ? { chainEntry: routed.chainEntry } : {}),
+  };
+}
+
+/** The chain counterpart of the single-fallback selection below it, for a caller about to send. */
+function selectWithChain(
+  primary: SelectableProvider,
+  entries: readonly ObserverFallbackEntry[],
+  nowMs: number,
+  sessionModel?: string,
+): ProviderSelection {
+  let walk = walkChain(primary, entries, nowMs, sessionModel);
+  let gatewayProbeClaimId: number | null = null;
+  // A built-in openrouter entry on a refusing gateway past its window is
+  // re-probed by exactly one caller, through the gateway's own claim; the rest
+  // go on down the chain until that probe resolves.
+  if (walk.routed.fallbackFrom !== null && walk.routed.provider === 'openrouter' && gatewayFallbackState() === 'probe') {
+    const admission = tryAdmitCmemGatewayProbe();
+    if (admission.admitted) gatewayProbeClaimId = admission.claimId;
+    else walk = walkChain(primary, entries, nowMs, sessionModel, new Map([['openrouter', 'held: cmem.ai re-probe in flight']]));
+  }
+  noteChainTransition(primary, walk, nowMs);
+  return selectionOf(walk.routed, gatewayProbeClaimId);
+}
+
+/**
+ * Last chain state logged per primary, like quotaFallbackStates: one line and
+ * one observer-health write per CHANGE of serving hop or skip reasons.
+ */
+const chainStates = new Map<SelectableProvider, string>();
+
+function noteChainTransition(primary: SelectableProvider, walk: ChainWalk, nowMs: number): void {
+  const serving = walk.hop?.name ?? null;
+  const signature = JSON.stringify([serving, walk.skipped]);
+  const previous = chainStates.get(primary);
+  // The primary serving with nothing skipped is the quiet default.
+  const quiet = serving === primary && walk.skipped.length === 0;
+  if (previous === signature || (previous === undefined && quiet)) return;
+  chainStates.set(primary, signature);
+  const skipped = walk.skipped.map(skip => `${skip.name} (${skip.reason})`).join(', ');
+  if (quiet) {
+    logger.info('SESSION', `Observer fallback chain: primary ${primary} is serving again`, { primary });
+  } else if (serving === null) {
+    logger.warn('SESSION', `Observer fallback chain: no hop can serve ${primary}'s work; capture waits until one clears. Skipped: ${skipped}`, { primary });
+  } else {
+    logger.warn('SESSION', `Observer fallback chain: "${serving}" is serving ${primary}'s work. Skipped: ${skipped || 'none'}`, {
+      primary,
+      serving,
+    });
+  }
+  const state: ObserverChainState = { primary, serving, skipped: walk.skipped, updatedAt: nowMs };
+  recordObserverChainState(state);
+}
+
+/**
+ * The chain as dispatch would walk it now for a session of `platformSource`,
+ * for status and diagnostics: which hop serves and why each one above it was
+ * passed over. Null when the chain is off or malformed. Read-only: it claims
+ * nothing and logs nothing. The cmem-gateway branch is not reflected here.
+ */
+export function describeObserverChain(platformSource?: string, sessionModel?: string): ObserverChainState | null {
+  const chain = readObserverFallbacks();
+  if (chain === null) return null;
+  const primary = primaryFor(platformSource, sessionModel);
+  const nowMs = Date.now();
+  const walk = walkChain(primary, chain, nowMs, sessionModel);
+  return { primary, serving: walk.hop?.name ?? null, skipped: walk.skipped, updatedAt: nowMs };
 }
 
 /**
@@ -356,22 +645,41 @@ export function getSelectedProvider(platformSource?: string, sessionModel?: stri
   return routedProviderFor(primaryFor(platformSource, sessionModel), platformSource, sessionModel);
 }
 
+/**
+ * The breaker key of the route `getSelectedProvider` reads: the provider, or
+ * `chain:<name>` when the fallback chain sends the work to an endpoint entry.
+ * For callers that pace or report on that route's breaker.
+ */
+export function getSelectedBreakerKey(platformSource?: string, sessionModel?: string): QuotaProvider {
+  const routed = routedFor(primaryFor(platformSource, sessionModel), platformSource, sessionModel);
+  return runBreakerKey(routed.provider, routed.chainEntry);
+}
+
 /** The read-only counterpart of `selectForPrimary`: where `primary`'s work goes right now. */
 function routedProviderFor(primary: SelectableProvider, platformSource?: string, sessionModel?: string): SelectableProvider {
+  return routedFor(primary, platformSource, sessionModel).provider;
+}
+
+function routedFor(primary: SelectableProvider, platformSource?: string, sessionModel?: string): RoutedProvider {
+  const asRoute = (route: RegularRoute | null): RoutedProvider => route
+    ? { provider: route.provider, fallbackFrom: primary, chainEntry: route.chainEntry }
+    : { provider: primary, fallbackFrom: null };
   if (primary === 'openrouter') {
     const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
     if (isCmemGatewayUrl(resolveOpenRouterConfig().apiUrl) && !cmemCapProbeAllowed()) {
-      return regularProviderAfterCmemCap(platformSource, sessionModel) ?? primary;
+      return asRoute(regularRouteAfterCmemCap(platformSource, sessionModel));
     }
     if (
       settings.CLAUDE_MEM_PRO_FALLBACK_AT
       && isCmemGatewayUrl(settings.CLAUDE_MEM_OPENROUTER_BASE_URL)
       && gatewayProbeWithheld(settings.CLAUDE_MEM_PRO_FALLBACK_AT)
     ) {
-      return cmemCapExhaustedAt() === null ? 'claude' : regularProviderAfterCmemCap(platformSource, sessionModel) ?? primary;
+      return cmemCapExhaustedAt() === null
+        ? { provider: 'claude', fallbackFrom: null }
+        : asRoute(regularRouteAfterCmemCap(platformSource, sessionModel));
     }
   }
-  return applyQuotaFallback(primary, Date.now(), sessionModel).provider;
+  return applyQuotaFallback(primary, Date.now(), sessionModel);
 }
 
 /**
@@ -390,9 +698,19 @@ function routedProviderFor(primary: SelectableProvider, platformSource?: string,
  * returns here, so it restarts quota-paused sessions on whichever provider can
  * take them.
  */
-export function quotaServingProvider(held: QuotaProvider, nowMs: number = Date.now()): SelectableProvider | null {
+export function quotaServingProvider(held: QuotaProvider, nowMs: number = Date.now()): QuotaProvider | null {
   // The primary Claude credential is held, but runs go on the other one meanwhile.
   if (held === 'claude' && claudeQuotaStandIn()) return 'claude';
+  if (readObserverFallbacks() !== null) {
+    // The same rule over breaker keys: a chain endpoint serves as `chain:<name>`.
+    const primaries = [globalPrimary(), ...readProviderBySource().values()].filter(provider => isProviderConfigured(provider));
+    const routes = (primaries.includes(held as SelectableProvider) ? [held as SelectableProvider] : primaries).map(primary => {
+      const routed = routedFor(primary);
+      return runBreakerKey(routed.provider, routed.chainEntry);
+    });
+    if (routes.some(serving => serving === held || isQuotaCooldownHolding(serving, nowMs))) return null;
+    return routes[0];
+  }
   if (readQuotaFallbackProvider() === null) return null;
   // The held provider's own routing when it is a primary here (the global one
   // or a mapped one). Otherwise it is only a fallback, and capture continues
@@ -442,7 +760,8 @@ const quotaNoticeResolution: QuotaFallbackResolver = (held, nowMs, activeHolds) 
   // notice stays role-free: it names only who is serving, and
   // quotaServingProvider names one only when every route still has one.
   const primaries = new Set([globalPrimary(), ...readProviderBySource().values()].filter(provider => isProviderConfigured(provider)));
-  if (primaries.size > 1) return quotaServingProvider(held, nowMs);
+  // A chain has no single backup either: the notice names who is serving.
+  if (primaries.size > 1 || readObserverFallbacks() !== null) return quotaServingProvider(held, nowMs);
   const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
   const selected = settings.CLAUDE_MEM_PROVIDER;
   const main = (['claude', 'gemini', 'openrouter', 'codex', 'openai-compatible'] as string[]).includes(selected)
@@ -494,8 +813,8 @@ const quotaNoticeResolution: QuotaFallbackResolver = (held, nowMs, activeHolds) 
 // cooldown in observer-health.json. See setQuotaFallbackResolver for why the
 // answer is injected from here rather than imported there.
 setQuotaFallbackResolver(quotaNoticeResolution);
-setUnservableProviderRouter((provider, message, window, profile) =>
-  provider === 'cmem-gateway' ? null : routeAroundUnservableProvider(provider, message, window, profile));
+setUnservableProviderRouter((provider, message, window, profile, route) =>
+  provider === 'cmem-gateway' ? null : routeAroundUnservableProvider(provider, message, window, profile, route));
 setSessionProviderResolver(configuredProviderForSource);
 
 /**
@@ -555,22 +874,49 @@ function isProviderConfigured(provider: SelectableProvider, sessionModel?: strin
  * provider, and a Codex session can continue on its signed-in ChatGPT plan.
  */
 export function regularProviderAfterCmemCap(platformSource?: string, sessionModel?: string): SelectableProvider | null {
+  return regularRouteAfterCmemCap(platformSource, sessionModel)?.provider ?? null;
+}
+
+interface RegularRoute {
+  provider: SelectableProvider;
+  /** A chain endpoint entry's name, when the route runs on one. */
+  chainEntry: string | null;
+}
+
+/**
+ * regularProviderAfterCmemCap with the chain endpoint it may land on. A set
+ * fallback chain is an explicit backup setting, so it wins like one: the work
+ * goes down the chain from the gateway.
+ */
+function regularRouteAfterCmemCap(platformSource?: string, sessionModel?: string): RegularRoute | null {
   const primary = primaryFor(platformSource, sessionModel);
   const available = (candidate: SelectableProvider) => candidate !== 'openrouter'
     && isFallbackAvailable(candidate, sessionModel) && !isQuotaCooldownHolding(candidate);
-  if (primary !== 'openrouter') return available(primary) ? primary : null;
+  if (primary !== 'openrouter') return available(primary) ? { provider: primary, chainEntry: null } : null;
 
+  const chain = readObserverFallbacks();
+  if (chain !== null) {
+    const hop = chainTargetAround('openrouter', 'openrouter', chain, Date.now(), sessionModel);
+    return hop ? { provider: hop.provider, chainEntry: hop.entry?.kind === 'endpoint' ? hop.entry.name : null } : null;
+  }
   if (usesDefaultClaudeBackup()) {
     const global = globalPrimary(sessionModel);
-    if (available(global)) return global;
-    if (platformSource && normalizePlatformSource(platformSource) === 'codex' && available('codex')) return 'codex';
+    if (available(global)) return { provider: global, chainEntry: null };
+    if (platformSource && normalizePlatformSource(platformSource) === 'codex' && available('codex')) return { provider: 'codex', chainEntry: null };
   }
-  return quotaFallbackTarget('openrouter', Date.now(), sessionModel);
+  const fallback = quotaFallbackTarget('openrouter', Date.now(), sessionModel);
+  return fallback ? { provider: fallback, chainEntry: null } : null;
 }
 
 function selectCapFallback(platformSource?: string, sessionModel?: string): ProviderSelection {
-  const regular = regularProviderAfterCmemCap(platformSource, sessionModel);
-  return regular ? { provider: regular, gatewayProbeClaimId: null, fallbackFrom: 'openrouter' }
+  const regular = regularRouteAfterCmemCap(platformSource, sessionModel);
+  return regular
+    ? {
+      provider: regular.provider,
+      gatewayProbeClaimId: null,
+      fallbackFrom: 'openrouter',
+      ...(regular.chainEntry ? { chainEntry: regular.chainEntry } : {}),
+    }
     : { provider: 'openrouter', gatewayProbeClaimId: null, capBlocked: true };
 }
 

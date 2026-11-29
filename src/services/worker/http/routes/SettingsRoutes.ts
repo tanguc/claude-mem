@@ -44,6 +44,9 @@ const SECRET_SETTING_KEYS = new Set([
   'CLAUDE_MEM_OPENROUTER_API_KEYS',
   'CLAUDE_MEM_OPENAI_COMPAT_API_KEY',
   'CLAUDE_MEM_OPENAI_COMPAT_API_KEYS',
+  // The observer fallback chain can carry inline keys ("api_key"). It is
+  // file/env only — never on the POST whitelist — and hidden from GET.
+  'CLAUDE_MEM_OBSERVER_FALLBACKS',
   'CLAUDE_MEM_CHROMA_API_KEY',
   'CLAUDE_MEM_CLOUD_SYNC_TOKEN',
   'CLAUDE_MEM_TELEGRAM_BOT_TOKEN',

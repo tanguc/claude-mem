@@ -1,4 +1,5 @@
 
+import type { ObserverChainState } from '../../shared/observer-health.js';
 import express, { Request, Response, Application } from 'express';
 import http from 'http';
 import * as fs from 'fs';
@@ -133,6 +134,12 @@ export interface ServerOptions {
   workerPath: string;
   runtime?: string;
   getAiStatus: () => AiStatus;
+  /**
+   * CLAUDE_MEM_OBSERVER_FALLBACKS as dispatch walks it now (the hop serving,
+   * the hops passed over and why), for /api/admin/doctor. Absent or null when
+   * the chain is off.
+   */
+  getObserverChain?: () => ObserverChainState | null;
   getDependencyHealth?: () => DependencyHealthSnapshot;
   getChromaCrashState?: () => ChromaCrashState | undefined;
   preBodyParserRoutes?: RouteHandler[];
@@ -668,6 +675,7 @@ export class Server {
       const minutes = Math.floor((uptimeSeconds % 3600) / 60);
       const formattedUptime = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
       const chromaCrashState = this.options.getChromaCrashState?.();
+      const observerChain = this.options.getObserverChain?.() ?? null;
       const queueHealth = this.options.getQueueHealth
         ? await this.options.getQueueHealth()
         : null;
@@ -690,6 +698,9 @@ export class Server {
           // here without publishing it to every peer on the network.
           ...(this.options.workerPath ? { workerPath: this.options.workerPath } : {}),
           ...(queueHealth ? { queue: queueHealth } : {}),
+          // The fallback chain's skip reasons can name a key file's path, so
+          // they stay here rather than on /api/health.
+          ...(observerChain ? { observerChain } : {}),
           ...(chromaCrashState
             ? { chroma: chromaCrashState }
             : {}),

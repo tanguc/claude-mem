@@ -45,6 +45,31 @@ The fallback needs its own credentials: a Gemini, OpenRouter or OpenAI-compatibl
 
 Choose **Codex (uses your ChatGPT subscription)** as the quota fallback to run the observer through the local Codex CLI while the main provider is held. Sign in with `codex login` and optionally set `CLAUDE_MEM_CODEX_MODEL`. This uses the ChatGPT subscription.
 
+## Fallback chain
+
+`CLAUDE_MEM_OBSERVER_FALLBACKS` replaces the single fallback with an ordered list. Work goes to the selected provider first, then to each entry top to bottom: the first one that can serve and is not on hold takes it. Each entry is either an OpenAI-compatible endpoint (a gateway, a provider called directly, or a local server) or one of claude-mem's built-in providers on its own settings and credentials.
+
+```json
+{
+  "CLAUDE_MEM_PROVIDER": "openai-compatible",
+  "CLAUDE_MEM_OBSERVER_FALLBACKS": [
+    { "name": "nanogpt", "base_url": "https://nano-gpt.com/api/v1", "model": "deepseek-v3.2", "api_key_env": "NANOGPT_API_KEY" },
+    { "name": "vllm", "base_url": "http://127.0.0.1:18000/v1", "model": "qwen3-30b-a3b" },
+    { "name": "anthropic", "provider": "claude" }
+  ]
+}
+```
+
+- **Endpoint entries** take `name` (`a-z`, `0-9`, `.`, `_`, `-`, unique), `base_url`, `model`, and at most one key source: `api_key` (the key itself), `api_key_env` (an environment variable of the worker), or `api_key_file` (`~/path` for a file holding the key, or `~/path#field` for a top-level field of a JSON file). With no key source, no `Authorization` header is sent, which is what local servers (vLLM, Ollama, LM Studio) want. An entry whose key cannot be read right now is skipped. Every request of an endpoint entry uses its own `model`; tier routing does not change it.
+- **Built-in entries** take `name` and `provider`: `claude`, `gemini`, `codex` or `openrouter`. They run exactly as that provider would as the single fallback, with its own settings and credentials. An entry naming the selected provider is skipped.
+- **Each entry has its own cooldown.** Two endpoint entries never share one, and neither shares the selected openai-compatible provider's. A built-in entry shares its provider's cooldown, since it is the same account.
+- **What moves work down the chain:** everything listed below under "Switches", and also refused credentials (401/403): the next entry has its own key.
+- **Going back:** when an entry's cooldown ends, one request probes it; if it answers, it takes the work back from every entry below it. The selected provider is re-probed the same way.
+- **When it is set and valid, `CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER` is ignored.** A malformed list (bad JSON, a duplicate name, both `provider` and `base_url`, an unknown provider, a missing `model` or `base_url`, more than one key source, an unknown field) is ignored as a whole: the worker log and `claude-mem doctor` say why, and the single fallback applies as if the list were unset.
+- The cmem.ai gateway handling and the Claude credential fallback run first, as before; the chain comes after them.
+- **Where to look:** the worker log names the entry that is serving and why the ones above it were skipped, once per change (`Observer fallback chain: "vllm" is serving openai-compatible's work. Skipped: openai-compatible (held: seven_day), nanogpt (held: auth)`). The same is recorded in `observer-health.json` (`observerChain`) and shown by `claude-mem doctor`. Keys are never logged.
+- The setting is file-only (it can hold keys): the viewer neither shows nor saves it.
+
 ## What switches, and what does not
 
 - **Switches:** a spent allowance (a 30-minute cooldown); rate limits and "over capacity" refusals that are still refused after the provider's own retries; outages (5xx, network errors, timeouts) that outlast the retries; and a provider that answers the same batch twice without usable output, which hands that batch to the fallback instead of dropping it (each a 90-second cooldown). Work moves back as soon as the cooldown ends and the original provider answers its probe.

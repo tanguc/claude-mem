@@ -62,6 +62,14 @@ export interface ActiveSession {
    * must not strand the work: the primary takes it back once it recovers.
    */
   fallbackFrom?: 'claude' | 'gemini' | 'openrouter' | 'codex' | 'openai-compatible' | null;
+  /**
+   * The CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry the current run is on
+   * (its name), else null/undefined. Such a run is an openai-compatible run
+   * whose config is the entry's base URL, model and key, and whose breaker is
+   * `chain:<name>` (observer-fallbacks' runBreakerKey) rather than the
+   * provider's. Set on every admission, so a run off the chain clears it.
+   */
+  observerChainEntry?: string | null;
   consecutiveRestarts: number;
   /**
    * Rejected replies (neither observation/summary XML nor the

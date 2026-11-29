@@ -55,7 +55,8 @@ import { logger } from '../utils/logger.js';
 import { GEMINI_REGION_REFUSAL_CODE } from './gemini-error-details.js';
 
 /** Which pools exist. One per provider that resolves an HTTP API key. */
-export type KeyPoolId = 'gemini' | 'openrouter' | 'openai-compatible';
+/** `chain:<name>`: one CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry's own key cooldowns. */
+export type KeyPoolId = 'gemini' | 'openrouter' | 'openai-compatible' | `chain:${string}`;
 
 export const API_KEY_COOLDOWN_FILENAME = 'api-key-cooldown.json';
 

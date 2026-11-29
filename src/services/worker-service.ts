@@ -174,7 +174,7 @@ import type { WorkerRef } from './worker/agents/types.js';
 import { GeminiProvider, classifyGeminiError } from './worker/GeminiProvider.js';
 import { OpenRouterProvider, classifyOpenRouterError } from './worker/OpenRouterProvider.js';
 import { OpenAICompatProvider } from './worker/OpenAICompatProvider.js';
-import { getSelectedProvider } from './worker/provider-dispatch.js';
+import { describeObserverChain, getSelectedProvider } from './worker/provider-dispatch.js';
 import { CodexProvider } from './worker/CodexProvider.js';
 import { ClassifiedProviderError, isClassified, type ProviderErrorClass } from './worker/provider-errors.js';
 import { PaginationHelper } from './worker/PaginationHelper.js';
@@ -467,6 +467,9 @@ export class WorkerService implements WorkerRef {
       onShutdown: (reason) => this.shutdown(reason ?? 'stop'),
       onRestart: () => this.shutdown('restart'),
       workerPath: __filename,
+      // Which fallback-chain hop serves and why the ones above it were passed
+      // over, for /api/admin/doctor; null while the chain is off.
+      getObserverChain: () => describeObserverChain(),
       getAiStatus: () => {
         const provider = getSelectedProvider();
         return {

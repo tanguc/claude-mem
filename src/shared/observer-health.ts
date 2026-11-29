@@ -69,6 +69,29 @@ export interface ObserverHealthState {
    * (or after it was cleared on a successful store).
    */
   quotaCooldown: ObserverQuotaCooldown | null;
+  /**
+   * Which CLAUDE_MEM_OBSERVER_FALLBACKS hop is doing the work, and why every
+   * hop above it was passed over. Written by dispatch on each change (one
+   * write per change, not per call). Absent when the chain is off, and in
+   * ledgers written by older builds. Never carries a key or a base URL.
+   */
+  observerChain?: ObserverChainState | null;
+}
+
+/** One hop dispatch passed over, by its chain name (the primary is named by its provider). */
+export interface ObserverChainSkip {
+  name: string;
+  /** e.g. 'held: rate_limit', 'held: auth', 'unavailable: key file ~/x cannot be read (ENOENT)'. */
+  reason: string;
+}
+
+export interface ObserverChainState {
+  /** The primary this route stands in for. */
+  primary: string;
+  /** The hop serving now: the primary's provider name or an entry's name. Null when none can. */
+  serving: string | null;
+  skipped: ObserverChainSkip[];
+  updatedAt: number;
 }
 
 /**
@@ -389,6 +412,26 @@ export function recordObserverQuotaCooldown(
   });
 }
 
+/** Record the fallback chain's serving hop (dispatch writes it on each change). */
+export function recordObserverChainState(
+  chain: ObserverChainState | null,
+  filePath: string = defaultHealthFilePath(),
+): void {
+  withLedgerLock(filePath, () => {
+    const prior = readObserverHealth(filePath) ?? EMPTY_STATE;
+    if (chain === null && (prior.observerChain ?? null) === null) return;
+    writeObserverHealth({
+      ...prior,
+      observerChain: chain === null ? null : {
+        primary: chain.primary,
+        serving: chain.serving,
+        skipped: chain.skipped.map(skip => ({ name: skip.name, reason: scrubErrorMessage(skip.reason) })),
+        updatedAt: chain.updatedAt,
+      },
+    }, filePath, prior);
+  });
+}
+
 /** Clear the cooldown field after the breaker is released. */
 export function clearObserverQuotaCooldown(
   filePath: string = defaultHealthFilePath(),
@@ -668,7 +711,9 @@ function legacyQuotaProviderName(provider: string, auth?: string): string {
     case 'codex': return 'Codex';
     case 'openai-compatible': return 'your OpenAI-compatible endpoint';
     case 'cmem-gateway': return 'cmem.ai';
-    default: return 'your memory provider';
+    default:
+      // A CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry (its name is [a-z0-9._-]).
+      return provider.startsWith('chain:') ? `your "${provider.slice('chain:'.length)}" fallback endpoint` : 'your memory provider';
   }
 }
 

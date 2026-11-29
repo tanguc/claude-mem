@@ -305,6 +305,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: string;
   CLAUDE_MEM_QUOTA_FALLBACK_MODEL: string;
   CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD: string;
+  CLAUDE_MEM_OBSERVER_FALLBACKS: string;         // JSON array (or JSON string) of ordered observer fallbacks; empty = off. See src/shared/observer-fallbacks.ts
   // Quota guard: per-window utilization (0–1) at which a subscription observer stops (#4230).
   CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: string;
   CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: string;
@@ -648,6 +649,18 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'claude',  // 'claude' (the Anthropic plan; '' means this too) | 'codex' (the local Codex CLI's ChatGPT login) | 'gemini' | 'openrouter' | 'openai-compatible' | 'off': where observer work goes while the selected provider cannot serve (spent allowance, rate limit or over capacity past its retries, outage, repeated unusable replies). Claude is used only when a Claude login or key exists; Codex only when a ChatGPT login exists. Values: QUOTA_FALLBACK_OPTIONS in src/ui/provider-options.ts
     CLAUDE_MEM_QUOTA_FALLBACK_MODEL: '',     // Claude model for a Claude fallback run; '' = CLAUDE_MEM_MODEL and tier routing. Ignored for other fallbacks (only ClaudeProvider reads modelOverride)
     CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD: '', // '' (off) | 'subscription' | 'api-key': the Claude credential to run on while the primary one is held for quota. 'subscription': the Claude Code login, for a spent ANTHROPIC_API_KEY. 'api-key': ANTHROPIC_FALLBACK_API_KEY from .env, for a login that is spent or paused by the quota guard. Tried before CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER
+    // Ordered observer fallback chain, tried top to bottom after the selected
+    // provider while it cannot serve (spent allowance or weekly cooldown, rate
+    // limit, outage/timeout/5xx/connection refused, refused credential,
+    // repeated unusable replies). Each entry is an OpenAI-compatible endpoint
+    // {"name","base_url","model", one optional "api_key" | "api_key_env" |
+    // "api_key_file" ("~/path" or "~/path#json_field")} or a built-in
+    // {"name","provider": claude|gemini|codex|openrouter} on that provider's own
+    // settings. Every entry has its own breaker; a held one is re-probed once
+    // its window elapses and takes the work back. Set and valid, it replaces
+    // CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER; malformed, it is ignored as a whole
+    // with one warning. File/env only (it can hold keys). '' = off.
+    CLAUDE_MEM_OBSERVER_FALLBACKS: '',
     CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: '0.95',          // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
     CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: '0.93',
     CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY_OPUS: '0.93',

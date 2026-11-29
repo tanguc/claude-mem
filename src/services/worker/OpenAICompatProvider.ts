@@ -32,7 +32,13 @@ import { resolveOpenRouterChatCompletionsUrl } from '../../shared/openrouter-bas
 import { keysForEndpoint } from '../../shared/cmem-gateway.js';
 import { describeNetworkFailure, isConnectionRefused, networkFailureSuffix } from '../../shared/network-failure.js';
 import { resolveOpenAICompatPreset, type OpenAICompatPreset } from '../../shared/openai-compat-presets.js';
-import { buildKeyPool, resolvePoolKeys, retryPolicyForPool, withKeyPool } from '../../shared/api-key-pool.js';
+import { buildKeyPool, resolvePoolKeys, retryPolicyForPool, withKeyPool, type KeyPoolId } from '../../shared/api-key-pool.js';
+import {
+  CHAIN_BREAKER_PREFIX,
+  OBSERVER_FALLBACKS_SETTING,
+  parseObserverFallbacks,
+  resolveObserverFallbackKey,
+} from '../../shared/observer-fallbacks.js';
 import { logger } from '../../utils/logger.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
 import { buildObservationPrompt, renderObservationPrompt, type ObservationPromptParts } from '../../sdk/prompts.js';
@@ -159,6 +165,10 @@ export interface OpenAICompatConfig {
   hostChosenModels?: Record<string, HostModelSetting>;
   /** Set for a Telegram wrap-up request (OpenAICompatibleProvider.formatTelegramWrapup). */
   plainText?: boolean;
+  /** Key-pool cooldown bucket. Default 'openai-compatible'; a chain endpoint has its own. */
+  poolId?: KeyPoolId;
+  /** A chain endpoint sends its own model on every request (OpenAICompatibleProvider). */
+  pinModel?: boolean;
 }
 
 /** The opt-ins that take a model id from the host instead of from claude-mem's own settings. */
@@ -687,6 +697,71 @@ export function resolveOpenAICompatConfig(
   };
 }
 
+/** The last chain endpoint whose key the cmem lock withheld, so it warns once. */
+let lastWithheldChainEntry: string | null = null;
+
+/**
+ * The config of a CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry, re-read from
+ * settings on every call like resolveOpenAICompatConfig: the entry's base URL,
+ * model and key, on the custom preset under the entry's name. Its key pool has
+ * its own cooldown bucket, the cmem key lock applies as it does to every
+ * openai-compatible key, and the host/session model opt-ins do not (they
+ * describe the primary endpoint).
+ *
+ * A key that cannot be read now (env unset, file gone) is a refused credential
+ * for this entry: an auth_invalid error arms its own breaker, and the chain
+ * moves to the next hop. An entry no longer in the chain is a setup error.
+ * Neither message carries the key.
+ */
+export function resolveObserverChainEndpointConfig(
+  name: string,
+  settingsPath: string = paths.settings(),
+): OpenAICompatConfig {
+  const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+  const parsed = parseObserverFallbacks(settings[OBSERVER_FALLBACKS_SETTING] as unknown);
+  const entry = parsed.ok ? parsed.entries.find(candidate => candidate.name === name) : undefined;
+  const label = `Fallback endpoint "${name}"`;
+  if (!entry || entry.kind !== 'endpoint') {
+    throw new ClassifiedProviderError(`${label} is no longer configured in ${OBSERVER_FALLBACKS_SETTING}`, {
+      kind: 'setup_required',
+      cause: new Error('chain entry missing'),
+    });
+  }
+  const key = resolveObserverFallbackKey(entry);
+  if (!key.ok) {
+    throw new ClassifiedProviderError(`${label}: ${key.error}`, {
+      kind: 'auth_invalid',
+      cause: new Error('chain entry key unavailable'),
+      action: `Fix the key source of "${name}" in ${OBSERVER_FALLBACKS_SETTING}`,
+    });
+  }
+  const apiUrl = resolveOpenRouterChatCompletionsUrl(entry.baseUrl);
+  const configuredKeys = key.key ? [key.key] : [];
+  const apiKeys = keysForEndpoint(apiUrl, configuredKeys);
+  if (apiKeys.length < configuredKeys.length) {
+    if (lastWithheldChainEntry !== name) {
+      lastWithheldChainEntry = name;
+      logger.warn('SDK', `Withholding the key of ${label}: a cmem.ai memory key (cm_pro_) only goes to the cmem gateway, and the gateway only takes one`);
+    }
+    throw new ClassifiedProviderError(`${label}: its key was withheld by the cmem key lock`, {
+      kind: 'auth_invalid',
+      cause: new Error('chain entry key withheld'),
+      action: `Give "${name}" the key its endpoint issued`,
+    });
+  }
+  return {
+    apiKey: apiKeys[0] ?? '',
+    apiKeys,
+    // No key source: a local server that takes none, so no Authorization header.
+    requiresApiKey: entry.key.source !== 'none',
+    model: entry.model,
+    apiUrl,
+    preset: { ...resolveOpenAICompatPreset('custom'), label },
+    poolId: `${CHAIN_BREAKER_PREFIX}${name}`,
+    pinModel: true,
+  };
+}
+
 function errorText(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const cause = error.cause instanceof Error ? error.cause.message : '';
@@ -726,6 +801,8 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
    * api-agent resolve without host options and keep the pinned config.
    */
   protected override configForSession(session: ActiveSession, host?: OpenAICompatHostOptions): OpenAICompatConfig {
+    // A fallback-chain run goes to its entry's endpoint, every turn of it.
+    if (session.observerChainEntry) return resolveObserverChainEndpointConfig(session.observerChainEntry);
     const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
     // Keep getConfig() as the pinned path so provider subclasses and the init
     // turn retain their existing config. Host mode opts into the full resolver.
@@ -745,6 +822,10 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       model: sessionModel,
       hostChosenModels: { ...config.hostChosenModels, [sessionModel]: 'CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION' },
     };
+  }
+
+  protected override wrapupConfig(chainEntry: string | null): OpenAICompatConfig {
+    return chainEntry ? resolveObserverChainEndpointConfig(chainEntry) : this.getConfig();
   }
 
   /** Extend this turn with already-queued events; normal confirm/reset covers every claim. */
@@ -835,7 +916,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     }
     try {
       return await withKeyPool(
-        { poolId: 'openai-compatible', keys: resolvePoolKeys(config), label: config.preset.label, rateLimitUntilNextKey },
+        { poolId: config.poolId ?? 'openai-compatible', keys: resolvePoolKeys(config), label: config.preset.label, rateLimitUntilNextKey },
         ({ key, poolSize }) => this.queryChatCompletions(history, key, poolSize, config, signal, perAttemptTimeoutMs, paidSendBudget, label?.sessionId),
       );
     } catch (error) {

@@ -130,7 +130,19 @@ const EMPTY_HISTORY_FALLBACK = '(context unavailable)';
  * resolution, request shape, token estimation, usage/cost reporting) are
  * supplied by abstract members.
  */
-export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string; model: string; plainText?: boolean; summaryModel?: string }> {
+export abstract class OpenAICompatibleProvider<TConfig extends {
+  apiKey: string;
+  model: string;
+  plainText?: boolean;
+  summaryModel?: string;
+  /**
+   * Every request of this config uses `model`: tier routing
+   * (CLAUDE_MEM_TIER_SUMMARY_MODEL) names a model of the selected provider,
+   * which an endpoint with one model of its own may not serve. Set for a
+   * CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry.
+   */
+  pinModel?: boolean;
+}> {
   protected dbManager: DatabaseManager;
   protected sessionManager: SessionManager;
 
@@ -264,17 +276,29 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     return resolveObserverMaxOutputTokens();
   }
 
+  /**
+   * The config a wrap-up is sent with: the provider's global config, unless a
+   * provider routes it like the session's run (`chainEntry`, the fallback
+   * chain endpoint that run is on).
+   */
+  protected wrapupConfig(chainEntry: string | null): TConfig {
+    void chainEntry;
+    return this.getConfig();
+  }
+
   /** Format a stored summary through this provider's normal summary-model query path. */
   async formatTelegramWrapup(
     input: TelegramWrapupFormatterInput,
     activeModelId?: string,
+    /** The fallback-chain endpoint the session's run is on, else null. */
+    chainEntry: string | null = null,
   ): Promise<string> {
-    const config = this.getConfig();
+    const config = this.wrapupConfig(chainEntry);
     if (!config.apiKey && this.requiresApiKey(config)) {
       throw this.missingApiKeyError();
     }
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const model = resolveSummaryTierModel(activeModelId ?? config.model, settings);
+    const model = config.pinModel ? config.model : resolveSummaryTierModel(activeModelId ?? config.model, settings);
     const summaryConfig = { ...config, model, plainText: true };
     const result = await this.query(
       [{ role: 'user', content: buildTelegramWrapupPrompt(input.summaryText) }],
@@ -734,7 +758,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // Resolve the paying model FIRST: tier routing (and the host's smallModel)
     // can pick a summary window narrower than the observation one.
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const summaryModel = resolveSummaryTierModel(config.model, settings, config.summaryModel);
+    const summaryModel = config.pinModel ? config.model : resolveSummaryTierModel(config.model, settings, config.summaryModel);
     const summaryConfig = summaryModel === config.model ? config : { ...config, model: summaryModel };
     if (summaryConfig !== config) {
       logger.debug('SESSION', 'Tier routing: summary model', {

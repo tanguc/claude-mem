@@ -16,7 +16,8 @@ import { OpenRouterProvider } from '../../OpenRouterProvider.js';
 import { OpenAICompatProvider } from '../../OpenAICompatProvider.js';
 import type { CodexProvider } from '../../CodexProvider.js';
 import { claudeQuotaStandIn } from '../../../../shared/claude-fallback-readiness.js';
-import { getSelectedProvider, recordCmemFallbackIfEligible, releaseCmemGatewayProbe, selectProviderForGenerator, type SelectableProvider } from '../../provider-dispatch.js';
+import { getSelectedBreakerKey, getSelectedProvider, recordCmemFallbackIfEligible, releaseCmemGatewayProbe, selectProviderForGenerator, type SelectableProvider } from '../../provider-dispatch.js';
+import { runBreakerKey } from '../../../../shared/observer-fallbacks.js';
 import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
@@ -50,6 +51,7 @@ import {
   releaseQuotaProbe,
   getQuotaCooldown,
   isQuotaCooldownActive,
+  isQuotaCooldownHolding,
   cooldownAppliesToCurrentAccount,
   resolveQuotaCooldownMs,
 } from '../../../../shared/quota-cooldown.js';
@@ -163,7 +165,7 @@ export class SessionRoutes extends BaseRouteHandler {
   private formatTelegramWrapup = async (input: TelegramWrapupFormatterInput): Promise<string> => {
     const activeSession = this.sessionManager.getSession(input.sessionDbId);
     const selection = activeSession?.currentProvider
-      ? { provider: activeSession.currentProvider, gatewayProbeClaimId: null }
+      ? { provider: activeSession.currentProvider, gatewayProbeClaimId: null, chainEntry: activeSession.observerChainEntry ?? null }
       : selectProviderForGenerator(activeSession?.platformSource ?? input.platformSource, activeSession?.observerModel);
     if (selection.capBlocked) throw new Error('CMEM credits are exhausted and the configured fallback is unavailable');
     const activeModelId = activeSession?.currentProvider ? activeSession.lastModelId : undefined;
@@ -181,7 +183,10 @@ export class SessionRoutes extends BaseRouteHandler {
           return await this.openRouterAgent.formatTelegramWrapup(input, activeModelId);
         case 'openai-compatible':
           if (!this.openAICompatAgent) throw new Error('OpenAI-compatible provider is not available');
-          return await this.openAICompatAgent.formatTelegramWrapup(input, activeModelId);
+          // A chain endpoint run's wrap-up goes to that endpoint, like its summaries.
+          return selection.chainEntry
+            ? await this.openAICompatAgent.formatTelegramWrapup(input, activeModelId, selection.chainEntry)
+            : await this.openAICompatAgent.formatTelegramWrapup(input, activeModelId);
         default:
           return await this.sdkAgent.formatTelegramWrapup(input, activeModelId);
       }
@@ -214,10 +219,15 @@ export class SessionRoutes extends BaseRouteHandler {
     let sessionIds = this.sessionManager.getResumableSessionIds(includeOperatorOnly);
     if (!includeOperatorOnly && sessionIds.length > 0) {
       // Each session is paced on the provider its own source dispatches to.
-      const probed = new Set<SelectableProvider>();
+      const probed = new Set<string>();
       sessionIds = sessionIds.filter(sessionDbId => {
         const session = this.sessionManager.getSession(sessionDbId);
-        const provider = getSelectedProvider(session?.platformSource, session?.observerModel);
+        const selected = getSelectedProvider(session?.platformSource, session?.observerModel);
+        // The route's breaker: a fallback-chain endpoint (an openai-compatible
+        // route) has its own.
+        const provider = selected === 'openai-compatible'
+          ? getSelectedBreakerKey(session?.platformSource, session?.observerModel)
+          : selected;
         const cooldown = getQuotaCooldown(provider);
         // The quota-fallback credential serves while the primary one is held, so it paces nothing.
         if (!cooldown || !cooldownAppliesToCurrentAccount(cooldown)
@@ -429,6 +439,7 @@ export class SessionRoutes extends BaseRouteHandler {
       }
       await this.admitAndStartGenerator(
         session, sessionDbId, selectedProvider, source, selection.gatewayProbeClaimId, null, selection.fallbackFrom ?? null,
+        selection.chainEntry ?? null,
       );
       return;
     }
@@ -440,7 +451,11 @@ export class SessionRoutes extends BaseRouteHandler {
     // provider immediately instead of leaving it stuck. A generator that HAS
     // acquired its slot (mid-response) is not aborted here — it switches at
     // its next message boundary (see below).
-    const providerChanged = Boolean(session.currentProvider && session.currentProvider !== selectedProvider);
+    // Two fallback-chain endpoints (or one and the openai-compatible primary)
+    // share a provider, so a route change is compared by breaker key.
+    const currentRoute = session.currentProvider ? runBreakerKey(session.currentProvider, session.observerChainEntry) : null;
+    const selectedRoute = runBreakerKey(selectedProvider, selection.chainEntry);
+    const providerChanged = Boolean(currentRoute && currentRoute !== selectedRoute);
     if (providerChanged && isSessionParkedForSlot(sessionDbId)) {
       // Defensive re-guard: `session` is already narrowed non-null by the
       // early return above, but this branch spans a 3-operand `&&` plus a
@@ -461,7 +476,7 @@ export class SessionRoutes extends BaseRouteHandler {
 
       await this.admitAndStartGenerator(
         session, sessionDbId, selectedProvider, source, selection.gatewayProbeClaimId, oldGeneratorPromise,
-        selection.fallbackFrom ?? null,
+        selection.fallbackFrom ?? null, selection.chainEntry ?? null,
       );
       return;
     }
@@ -475,7 +490,12 @@ export class SessionRoutes extends BaseRouteHandler {
     // provider (#4846). Not when dispatch routes around the provider this
     // generator runs on: it is that provider's probe, or its own failure moves
     // the work to the fallback, so a switch would only restart a healthy run.
-    const switchNeeded = providerChanged && (selection.fallbackFrom ?? null) !== session.currentProvider;
+    // On the fallback chain, the run's own breaker holding is that same case:
+    // dispatch passed over the hop this generator runs on.
+    const routedAroundCurrent = selection.chainEntry != null || session.observerChainEntry != null
+      ? currentRoute !== null && isQuotaCooldownHolding(currentRoute)
+      : (selection.fallbackFrom ?? null) === session.currentProvider;
+    const switchNeeded = providerChanged && !routedAroundCurrent;
     if (switchNeeded && !session.providerSwitchPending) {
       logger.info('SESSION', 'Provider changed, will switch at the next message boundary', {
         sessionId: sessionDbId,
@@ -504,8 +524,13 @@ export class SessionRoutes extends BaseRouteHandler {
     previousGenerator: Promise<void> | null = null,
     /** The provider this run stands in for when dispatch took the quota fallback, else null. */
     fallbackFrom: SelectableProvider | null = null,
+    /** The fallback-chain endpoint entry this run goes to, else null. */
+    chainEntry: string | null = null,
   ): Promise<void> {
     let quotaProbeClaimId: number | null = null;
+    // Admission, probe claims and cooldown reads go through the run's own
+    // breaker: a fallback-chain endpoint's, else the provider's.
+    const breakerKey = runBreakerKey(selectedProvider, chainEntry);
     try {
       // Must fully await the OLD generator's .catch().finally() chain (which
       // runs handleGeneratorExit) before starting a new one: handleGeneratorExit
@@ -543,7 +568,7 @@ export class SessionRoutes extends BaseRouteHandler {
       // Claim the probe rather than merely reading the clock: every live session
       // sees the window elapse at the same instant, so a bare check would let
       // them all through together.
-      const admission = tryAdmitQuotaProbe(selectedProvider);
+      const admission = tryAdmitQuotaProbe(breakerKey);
       // The primary Claude credential is held: run on the quota-fallback one
       // (dispatch logs the switch). No probe claim is taken; the primary's own
       // probe still runs when its window elapses.
@@ -552,7 +577,7 @@ export class SessionRoutes extends BaseRouteHandler {
       if (!admission.admitted && !standIn) {
         // This run is not starting, so it must not hold the gateway re-probe.
         releaseCmemGatewayProbe(gatewayProbeClaimId);
-        const cooldown = getQuotaCooldown(selectedProvider);
+        const cooldown = getQuotaCooldown(breakerKey);
         // A quota/auth outage must not turn later hooks into a backlog. A
         // short rate limit may retain the bounded live buffer; spent quota
         // and refused credentials skip it, including legacy paused work.
@@ -567,6 +592,7 @@ export class SessionRoutes extends BaseRouteHandler {
           sessionId: sessionDbId,
           source,
           provider: selectedProvider,
+          ...(chainEntry ? { chainEntry } : {}),
           ...(cooldown?.cause ? { cause: cooldown.cause } : {}),
           ...(cooldown?.window ? { window: cooldown.window } : {}),
           probeInFlight: cooldown?.probeInFlightSinceMs !== null,
@@ -588,12 +614,15 @@ export class SessionRoutes extends BaseRouteHandler {
       if (this.sessionManager.getSession(sessionDbId) !== session
         || this.sessionManager.isSessionDeleting?.(sessionDbId)
         || session.abortReason === 'shutdown') {
-        releaseQuotaProbe(selectedProvider, quotaProbeClaimId);
+        releaseQuotaProbe(breakerKey, quotaProbeClaimId);
         releaseCmemGatewayProbe(gatewayProbeClaimId);
         return;
       }
       this.applyQuotaFallbackModel(session, selectedProvider, fallbackFrom);
       session.fallbackFrom = fallbackFrom;
+      // Read by OpenAICompatProvider (the entry's endpoint) and by every
+      // breaker operation of this run (runBreakerKey).
+      session.observerChainEntry = chainEntry;
       // The claim travels with the run that took it: only that run may release
       // it, or an earlier generator's exit would clear a later session's probe.
       await this.startGeneratorWithProvider(
@@ -603,7 +632,7 @@ export class SessionRoutes extends BaseRouteHandler {
       // Neither claim may outlive a run that never started, or it wedges its
       // probe shut until it goes stale. A generator that did start releases
       // its own on exit; releasing again is a no-op, scoped to the claim id.
-      releaseQuotaProbe(selectedProvider, quotaProbeClaimId);
+      releaseQuotaProbe(breakerKey, quotaProbeClaimId);
       releaseCmemGatewayProbe(gatewayProbeClaimId);
       throw error;
     }

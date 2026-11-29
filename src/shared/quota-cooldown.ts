@@ -50,7 +50,13 @@ import {
   type ObserverQuotaReason,
 } from './observer-health.js';
 
-export type QuotaProvider = 'claude' | 'gemini' | 'openrouter' | 'codex' | 'openai-compatible' | 'cmem-gateway';
+/**
+ * `chain:<name>` is one CLAUDE_MEM_OBSERVER_FALLBACKS endpoint entry
+ * (src/shared/observer-fallbacks.ts): each has its own breaker, armed, probed
+ * and cleared exactly like a provider's, so two endpoints never share a
+ * cooldown and none shares the primary openai-compatible provider's.
+ */
+export type QuotaProvider = 'claude' | 'gemini' | 'openrouter' | 'codex' | 'openai-compatible' | 'cmem-gateway' | `chain:${string}`;
 
 /** The credential a Claude run billed: an ANTHROPIC_API_KEY, or the Claude Code login. */
 export type ClaudeCredential = 'api-key' | 'subscription';
@@ -590,6 +596,8 @@ export type UnservableProviderRouter = (
   message: string,
   window: 'unavailable' | 'rate_limit',
   profile?: string,
+  /** The failing run's session, so the fallback chain is walked from its own primary. */
+  route?: { platformSource?: string; sessionModel?: string },
 ) => QuotaProvider | null;
 
 let unservableProviderRouter: UnservableProviderRouter | null = null;

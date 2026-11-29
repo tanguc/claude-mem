@@ -34,11 +34,13 @@ import {
   recordCodexCliSetupRequired,
 } from '../../../shared/dependency-health.js';
 import { canCmemGatewayServe } from '../../../shared/cmem-gateway.js';
+import { runBreakerKey } from '../../../shared/observer-fallbacks.js';
 import {
   releaseQuotaProbe,
   recordAuthCooldown,
   recordQuotaExhausted,
   type ClaudeCredential,
+  type QuotaProvider,
   QUOTA_EXHAUSTED_RECHECK_COOLDOWN_MS,
 } from '../../../shared/quota-cooldown.js';
 import {
@@ -204,6 +206,11 @@ export async function startGeneratorWithProvider(
   });
 
   session.currentProvider = provider;
+  // This run's breaker: its fallback-chain endpoint's (set by admission just
+  // before this start), else its provider's. Taken now, so a later admission
+  // of the same session cannot change which breaker this run settles.
+  const breaker: QuotaProvider = runBreakerKey(provider, session.observerChainEntry);
+  const route = { platformSource: session.platformSource, sessionModel: session.observerModel };
   session.lastGeneratorActivity = Date.now();
   // Providers refine this per-prompt ('init'|'ingest'|'summarize'); this is
   // the fallback when a generator dies before dispatching its first prompt.
@@ -347,7 +354,7 @@ export async function startGeneratorWithProvider(
         // default the Anthropic plan) can take the work, hold this provider
         // briefly and move the buffered work there now, rather than waiting
         // for the next captured event to hit the same outage.
-        const fallback = routeAroundUnservableProvider(provider, classified.message, 'unavailable', session.observerProfile);
+        const fallback = routeAroundUnservableProvider(breaker, classified.message, 'unavailable', session.observerProfile, route);
         if (fallback !== null) {
           logger.warn('SESSION', 'Provider unavailable after its retries; buffered work moves to the fallback', {
             ...pauseContext,
@@ -379,7 +386,7 @@ export async function startGeneratorWithProvider(
           ...(classified.requestId ? { requestId: classified.requestId } : {}),
           ...observerUsageLogFields(session),
         }, describeProviderError(classified));
-        scheduledResume = bookClassifiedFailure(session, provider, classified);
+        scheduledResume = bookClassifiedFailure(session, provider, classified, breaker);
       } else {
         logger.error('SESSION', 'Generator failed', {
           sessionId: session.sessionDbId,
@@ -422,7 +429,7 @@ export async function startGeneratorWithProvider(
         }
         // This run is over even though it skips finalization, so it must not
         // keep holding the probe.
-        releaseQuotaProbe(provider, quotaProbeClaimId);
+        releaseQuotaProbe(breaker, quotaProbeClaimId);
         releaseCmemGatewayProbe(gatewayProbeClaimId);
         return;
       }
@@ -445,7 +452,7 @@ export async function startGeneratorWithProvider(
         const quotaReason = pause.reason ?? (pause.kind === 'quota_exhausted' && pause.message !== AMBIGUOUS_QUOTA_MESSAGE
           ? providerQuotaRefusalReason(provider, session)
           : { kind: 'unknown' as const });
-        recordQuotaExhausted(provider, pause.message, reason?.split(':')[1], undefined, session.observerProfile, primaryCredentialOf(session, provider), quotaReason);
+        recordQuotaExhausted(breaker, pause.message, reason?.split(':')[1], undefined, session.observerProfile, primaryCredentialOf(session, provider), quotaReason);
         // Quota returned as assistant prose never throws, so it never reaches
         // the .catch above and never armed the health ledger. Without this the
         // session-start warning is structurally blind to an entire outage
@@ -459,10 +466,10 @@ export async function startGeneratorWithProvider(
       // the fallback when one can serve, otherwise hold the provider for the
       // short 'rate_limit' window, never the half-hour quota cooldown.
       if (reason === OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON && !failureBooked) {
-        if (routeAroundUnservableProvider(provider, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', session.observerProfile) !== null) {
+        if (routeAroundUnservableProvider(breaker, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', session.observerProfile, route) !== null) {
           scheduledResume = { afterMs: 0, source: 'provider-fallback' };
         } else {
-          recordQuotaExhausted(provider, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', undefined, session.observerProfile);
+          recordQuotaExhausted(breaker, OBSERVER_TEXT_RATE_LIMIT_MESSAGE, 'rate_limit', undefined, session.observerProfile);
         }
         recordObserverFailure(provider, { message: OBSERVER_TEXT_RATE_LIMIT_MESSAGE, kind: 'rate_limit' });
       }
@@ -545,7 +552,7 @@ export async function startGeneratorWithProvider(
       // already deleted the breaker and a fresh refusal already re-armed it;
       // this covers aborts and crashes, so a claim can never outlive its
       // request and wedge the provider shut.
-      releaseQuotaProbe(provider, quotaProbeClaimId);
+      releaseQuotaProbe(breaker, quotaProbeClaimId);
       releaseCmemGatewayProbe(gatewayProbeClaimId);
 
       await handleGeneratorExit(session, reason, {
@@ -678,18 +685,23 @@ function bookClassifiedFailure(
   session: ActiveSession,
   provider: SelectableProvider,
   error: ClassifiedProviderError,
+  /** The run's breaker: `provider`, or its fallback-chain endpoint's own. */
+  breaker: QuotaProvider = provider,
 ): { afterMs: number; source: string } | null {
+  const route = { platformSource: session.platformSource, sessionModel: session.observerModel };
   let resume: { afterMs: number; source: string } | null = null;
   switch (error.kind) {
     case 'quota_exhausted':
       // A spent allowance: withhold requests for a cooldown, then let one
       // through to re-probe, instead of one doomed request per event (#3634).
-      recordQuotaExhausted(provider, error.message, undefined, undefined, session.observerProfile, primaryCredentialOf(session, provider), providerQuotaRefusalReason(provider, session));
+      recordQuotaExhausted(breaker, error.message, undefined, undefined, session.observerProfile, primaryCredentialOf(session, provider), providerQuotaRefusalReason(provider, session));
       break;
     case 'auth_invalid':
       // A refused credential fails every request until the user acts; the
       // cooldown stops one wasted request per captured event.
-      recordAuthCooldown(provider, error.message, session.observerProfile);
+      // On the fallback chain this breaker is also what moves the next event
+      // to the next hop: the chain routes around a refused credential.
+      recordAuthCooldown(breaker, error.message, session.observerProfile);
       break;
     case 'rate_limit': {
       // Never a spent allowance: a limit that names a day or longer is
@@ -708,7 +720,7 @@ function bookClassifiedFailure(
       // the limit already outlasted the provider's in-place retries: hold the
       // provider for the throttle cooldown and move the work there now, rather
       // than resuming into the same refusal.
-      if (routeAroundUnservableProvider(provider, error.message, 'rate_limit', session.observerProfile) !== null) {
+      if (routeAroundUnservableProvider(breaker, error.message, 'rate_limit', session.observerProfile, route) !== null) {
         resume = { afterMs: 0, source: 'provider-fallback' };
         break;
       }
@@ -720,7 +732,7 @@ function bookClassifiedFailure(
           source: 'rate-limit',
         };
       } else {
-        recordQuotaExhausted(provider, error.message, 'rate_limit', undefined, session.observerProfile, undefined, { kind: 'busy' });
+        recordQuotaExhausted(breaker, error.message, 'rate_limit', undefined, session.observerProfile, undefined, { kind: 'busy' });
       }
       break;
     }

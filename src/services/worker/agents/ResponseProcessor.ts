@@ -28,6 +28,7 @@ import {
   routeAroundUnservableProviderIfLoaded,
   syncObserverHealthQuotaCooldown,
 } from '../../../shared/quota-cooldown.js';
+import { runBreakerKey } from '../../../shared/observer-fallbacks.js';
 import { recycleObserverConversation } from '../session/recycle-conversation.js';
 import { OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON } from '../session/abort-reason.js';
 import { clearRejectedOutput, recordRejectedOutput } from '../session/OutputRecovery.js';
@@ -454,7 +455,8 @@ function releaseQuotaBreaker(session: ActiveSession): void {
   if (session.currentProvider === 'codex') {
     syncObserverHealthQuotaCooldown();
   } else if (session.currentProvider && !session.claudeAuthOverride) {
-    clearQuotaCooldown(session.currentProvider);
+    // A fallback-chain endpoint run proves its own breaker, not the provider's.
+    clearQuotaCooldown(runBreakerKey(session.currentProvider, session.observerChainEntry));
   }
 }
 
@@ -942,10 +944,11 @@ export async function processAgentResponse(
       // the same one retry; the fallback is never routed around itself.
       const fallback = session.currentProvider
         ? routeAroundUnservableProviderIfLoaded(
-          session.currentProvider,
+          runBreakerKey(session.currentProvider, session.observerChainEntry),
           `The observer answered a queued batch twice without observation XML (${outputClass})`,
           'unavailable',
           session.observerProfile,
+          { platformSource: session.platformSource, sessionModel: session.observerModel },
         )
         : null;
       if (fallback !== null) {

@@ -29,6 +29,7 @@ import { withoutLoadedRulesPointer } from '../../shared/claude-code-rules-import
 import { dispatchClaudeMemMessage, formatClaudeMemMessage, nextClaudeMemMessage } from '../../shared/claude-mem-messages.js';
 import { proTrialLine } from '../../shared/pro-promo.js';
 import { providersMappedBySource } from '../../shared/provider-by-source.js';
+import { observerFallbackBuiltins } from '../../shared/observer-fallbacks.js';
 import {
   cmemGatewayRole,
   hasShownProFallbackNotice,
@@ -550,6 +551,8 @@ export const contextHandler: EventHandler = {
     const usesClaudeCredentials = (settings.CLAUDE_MEM_PROVIDER || 'claude') === 'claude'
       || mappedProviders.includes('claude')
       || fallbackSetting === 'claude' || fallbackSetting === ''
+      // A built-in Claude entry of the fallback chain runs on these credentials too.
+      || observerFallbackBuiltins(settings.CLAUDE_MEM_OBSERVER_FALLBACKS).includes('claude')
       || (gatewayRole === 'primary' && Boolean(settings.CLAUDE_MEM_PRO_FALLBACK_AT));
     const staleReason = usesClaudeCredentials ? readStaleMarker() : null;
     if (staleReason) {
