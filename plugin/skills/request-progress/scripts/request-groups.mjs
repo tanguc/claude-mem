@@ -1137,6 +1137,8 @@ var init_SettingsDefaultsManager = __esm({
         // Model id passed verbatim. Empty = the preset's default model.
         CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION: "false",
         // opt-in: use the model selected in the host session
+        CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_HOST: "false",
+        // opt-in: read host configured model
         CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: "",
         CLAUDE_MEM_OPENAI_COMPAT_REASONING: "",
         // off | on. Empty = off: every openai-compatible request sends reasoning:{enabled:false}. "on" leaves reasoning to the endpoint.
@@ -1148,6 +1150,18 @@ var init_SettingsDefaultsManager = __esm({
         // Claude model for a Claude fallback run; '' = CLAUDE_MEM_MODEL and tier routing. Ignored for other fallbacks (only ClaudeProvider reads modelOverride)
         CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD: "",
         // '' (off) | 'subscription' | 'api-key': the Claude credential to run on while the primary one is held for quota. 'subscription': the Claude Code login, for a spent ANTHROPIC_API_KEY. 'api-key': ANTHROPIC_FALLBACK_API_KEY from .env, for a login that is spent or paused by the quota guard. Tried before CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER
+        // Ordered observer fallback chain, tried top to bottom after the selected
+        // provider while it cannot serve (spent allowance or weekly cooldown, rate
+        // limit, outage/timeout/5xx/connection refused, refused credential,
+        // repeated unusable replies). Each entry is an OpenAI-compatible endpoint
+        // {"name","base_url","model", one optional "api_key" | "api_key_env" |
+        // "api_key_file" ("~/path" or "~/path#json_field")} or a built-in
+        // {"name","provider": claude|gemini|codex|openrouter} on that provider's own
+        // settings. Every entry has its own breaker; a held one is re-probed once
+        // its window elapses and takes the work back. Set and valid, it replaces
+        // CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER; malformed, it is ignored as a whole
+        // with one warning. File/env only (it can hold keys). '' = off.
+        CLAUDE_MEM_OBSERVER_FALLBACKS: "",
         CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: "0.95",
         // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: "0.93",
@@ -1273,6 +1287,8 @@ var init_SettingsDefaultsManager = __esm({
         // chroma-mcp starts as `nice -n N uvx ...` where `nice` exists (not Windows). 0 = off, max 19
         CLAUDE_MEM_CHROMA_MAX_THREADS: "0",
         // Opt-in cap on chroma-mcp's embedding threads and Linux CPU affinity (`taskset`). 0 = off: 39f110260 removed an always-on cap that slowed backfill. 2 suits machines where chroma-mcp pins cores (#6365)
+        CLAUDE_MEM_CHROMA_EXCLUDE_NEWER: "default",
+        // uvx --exclude-newer cutoff that freezes chroma-mcp's resolve (#3610). Not a date: this file seeds every default, and a seeded date would never follow a release's bump. '' = off (mirrors without PEP 700 upload times); or a YYYY-MM-DD date / RFC 3339 timestamp
         // Embedding function used when creating the Chroma collection. 'default' is
         // the local all-MiniLM-L6-v2 (English-tuned). The pinned chroma-mcp also
         // accepts 'openai', 'cohere', 'jina', 'voyageai' and 'roboflow'; those are
@@ -1503,8 +1519,8 @@ var init_SettingsDefaultsManager = __esm({
         // DISABLE_UPDATES and CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC also turn it
         // off, set in the environment or in the env block of Claude Code's user or
         // managed settings.
-        CLAUDE_MEM_AUTO_UPDATE: "true",
-        // only 'true' (any case) is on; 'false' or any other value = never check for or install an update
+        CLAUDE_MEM_AUTO_UPDATE: "false",
+        // fork: off, and the worker never starts the updater. Upstream: only 'true' (any case) is on; 'false' or any other value = never check for or install an update
         CLAUDE_MEM_AUTO_UPDATE_PROMOTED_RELEASE_URL: "",
         // Empty = the built-in release switch (DEFAULT_PROMOTED_RELEASE_URL in src/services/auto-update/auto-update-check.ts), so a saved settings.json never pins it; tests and the sandbox run point it at a local server or a file:// path in settings.json, since the updater never reads its environment variable
         CLAUDE_MEM_PROJECT_NAME_SOURCE: "path"
@@ -6809,6 +6825,20 @@ function buildAgentView(state, records2, { now = Date.now(), workLimit = 240, ac
     if (stop) evidence2.push({ evidence: stop.source, atEpoch: stop.stoppedAtEpoch, sourceRef: { kind: "work-state", id: stop.entryId } });
     if (group.launch?.returnedAtEpoch) evidence2.push({ evidence: "agent-call-returned", atEpoch: group.launch.returnedAtEpoch, sourceRef: group.launch.shared ? null : { kind: "tool-use", id: group.launch.toolUseId } });
     return evidence2.filter((entry) => entry.atEpoch >= lastActive).sort((a, b) => b.atEpoch - a.atEpoch)[0] ?? null;
+  }
+  const promptsBySessionId = /* @__PURE__ */ new Map();
+  for (const prompt of prompts) {
+    if (!promptsBySessionId.has(prompt.session_db_id)) promptsBySessionId.set(prompt.session_db_id, []);
+    promptsBySessionId.get(prompt.session_db_id).push(prompt);
+  }
+  const groupedSessionIds = new Set([...groups.values()].filter((group) => !group.isSubagent).map((group) => group.sessionId));
+  for (const session of sessions) {
+    if (session.id == null || groupedSessionIds.has(session.id)) continue;
+    if (ledger?.groups?.ignored?.[conversationKey(session)]) continue;
+    const own2 = promptsBySessionId.get(session.id) ?? [];
+    if (!originalFor(session, own2)) continue;
+    const group = getGroup({ session, agentId: null, agentType: null, project: session.project });
+    group.lastActivityEpoch = Math.max(group.lastActivityEpoch, session.started_at_epoch ?? 0, ...own2.map((prompt) => prompt.created_at_epoch ?? 0));
   }
   const agents = [...groups.values()].map((group) => {
     const { lastActivityEpoch, ...publicGroup } = group;
