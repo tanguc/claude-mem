@@ -1,5 +1,6 @@
 import { afterEach, describe, test, expect, jest } from 'bun:test';
 import { SessionMessageBuffer } from '../../../src/services/worker/SessionMessageBuffer.js';
+import { LIVE_OBSERVER_MAX_AGE_MS } from '../../../src/shared/observer-work-policy.js';
 import type { PendingMessage, PendingMessageWithId } from '../../../src/services/worker-types.js';
 
 function obs(toolName: string, toolUseId?: string): PendingMessage {
@@ -241,12 +242,12 @@ describe('SessionMessageBuffer (in-RAM observation buffer)', () => {
       const buffer = new SessionMessageBuffer();
       buffer.enqueue(1, obs('Read', 'a'));
 
-      now.mockReturnValue(START_MS + 4 * 60_000);
+      now.mockReturnValue(START_MS + LIVE_OBSERVER_MAX_AGE_MS - 60_000);
       buffer.enqueue(1, obs('Write', 'b'));
       expect(buffer.getPendingCount(1)).toBe(2);
       expect(buffer.getExpiredInputCount()).toBe(0);
 
-      now.mockReturnValue(START_MS + 5 * 60_000 + 1);
+      now.mockReturnValue(START_MS + LIVE_OBSERVER_MAX_AGE_MS + 1);
       buffer.enqueue(1, obs('Edit', 'c'));
       // Only the first input is past its age; the write from a minute ago and
       // the one that triggered the prune stay buffered.

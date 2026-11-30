@@ -7,6 +7,7 @@ import { handleGeneratorExit } from '../../src/services/worker/session/Generator
 import { getSupervisor } from '../../src/supervisor/index.js';
 import * as processRegistry from '../../src/supervisor/process-registry.js';
 import { logger } from '../../src/utils/logger.js';
+import { LIVE_OBSERVER_MAX_AGE_MS } from '../../src/shared/observer-work-policy.js';
 
 let spies: Array<ReturnType<typeof spyOn>>;
 let warnSpy: ReturnType<typeof spyOn>;
@@ -128,7 +129,7 @@ describe('GeneratorExitHandler releases orphaned claims on a preserved pause', (
     }).buffers.get(60)!;
     // While claimed, the item is exempt from expiry (a live send owns it).
     list[0].claimed = true;
-    list[0].bufferedAt = Date.now() - 6 * 60 * 1000; // past the 5-minute window
+    list[0].bufferedAt = Date.now() - LIVE_OBSERVER_MAX_AGE_MS - 60_000; // past the RAM-only age window
     expect(manager.getMessageBuffer().getPendingCount(60)).toBe(1);
 
     // Release through the real pause path (the contract's claim-release site).
