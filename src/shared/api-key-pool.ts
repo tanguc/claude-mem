@@ -118,6 +118,22 @@ export function retryPolicyForPool(poolSize: number): { nonRetryableKinds?: read
 }
 
 /**
+ * The same idea one level up: a request that still has an observer fallback
+ * hop after it must not wait out a rate limit or quota in place (up to 60s per
+ * retry), because the chain has another account to move to. Without this, a
+ * rate-limited primary stalled the queue long enough for buffered inputs to
+ * expire. The last hop, or a setup with no chain, keeps waiting in place.
+ */
+export function retryPolicyFor(poolSize: number, hasNextChainHop: boolean): { nonRetryableKinds?: readonly string[] } {
+  const kinds = new Set(retryPolicyForPool(poolSize).nonRetryableKinds ?? []);
+  if (hasNextChainHop) {
+    kinds.add('rate_limit');
+    kinds.add('quota_exhausted');
+  }
+  return kinds.size > 0 ? { nonRetryableKinds: [...kinds] } : {};
+}
+
+/**
  * The shape this module needs from a classified provider error.
  *
  * Read structurally rather than by importing `ClassifiedProviderError`, for two

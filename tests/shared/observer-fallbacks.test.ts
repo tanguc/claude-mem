@@ -4,6 +4,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import {
   describeObserverFallbackEntry,
+  hasNextChainHop,
   observerFallbackBreakerKey,
   observerFallbackBuiltins,
   parseObserverFallbacks,
@@ -170,5 +171,28 @@ describe('breaker keys', () => {
     expect(line).toBe('vllm (endpoint, model qwen3, key from inline)');
     expect(line).not.toContain('sk-hidden');
     expect(line).not.toContain('pw@');
+  });
+});
+
+describe('hasNextChainHop', () => {
+  const chain = [
+    { name: 'gmail2', base_url: 'http://127.0.0.1:8317/v1', model: 'a' },
+    { name: 'sirius', base_url: 'http://127.0.0.1:8317/v1', model: 'b' },
+  ];
+
+  it('gives the primary the whole chain', () => {
+    expect(hasNextChainHop(chain, undefined)).toBe(true);
+    expect(hasNextChainHop(chain, 'openai-compatible')).toBe(true);
+  });
+
+  it('gives a chain entry only what follows it', () => {
+    expect(hasNextChainHop(chain, 'chain:gmail2')).toBe(true);
+    expect(hasNextChainHop(chain, 'chain:sirius')).toBe(false);
+    expect(hasNextChainHop(chain, 'chain:removed')).toBe(false);
+  });
+
+  it('treats a missing or invalid chain as none', () => {
+    expect(hasNextChainHop(undefined, undefined)).toBe(false);
+    expect(hasNextChainHop('not json', undefined)).toBe(false);
   });
 });

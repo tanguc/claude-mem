@@ -32,9 +32,10 @@ import { resolveOpenRouterChatCompletionsUrl } from '../../shared/openrouter-bas
 import { keysForEndpoint } from '../../shared/cmem-gateway.js';
 import { describeNetworkFailure, isConnectionRefused, networkFailureSuffix } from '../../shared/network-failure.js';
 import { resolveOpenAICompatPreset, type OpenAICompatPreset } from '../../shared/openai-compat-presets.js';
-import { buildKeyPool, resolvePoolKeys, retryPolicyForPool, withKeyPool, type KeyPoolId } from '../../shared/api-key-pool.js';
+import { buildKeyPool, resolvePoolKeys, retryPolicyFor, withKeyPool, type KeyPoolId } from '../../shared/api-key-pool.js';
 import {
   CHAIN_BREAKER_PREFIX,
+  hasNextChainHop,
   OBSERVER_FALLBACKS_SETTING,
   parseObserverFallbacks,
   resolveObserverFallbackKey,
@@ -1059,7 +1060,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       // may be resent once if it fails before any output.
       ...(streamed ? { attemptDeadlineOwnedByCaller: true, retryBeforeOutput: true } : {}),
       ...(signal ? { maxRetries: 0 } : {}),
-      ...retryPolicyForPool(poolSize),
+      ...retryPolicyFor(poolSize, hasNextChainHop(settings[OBSERVER_FALLBACKS_SETTING] as unknown, config.poolId)),
     });
 
     let choice = data.choices?.[0];

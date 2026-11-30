@@ -229,6 +229,20 @@ export function observerFallbackBuiltins(raw: unknown): ObserverFallbackBuiltin[
  * its provider: it runs on that provider's credentials and account, and the
  * provider arms and clears that key itself (Codex does so inside its query).
  */
+/**
+ * Whether the observer chain still has a hop after the request that uses this
+ * key pool: the primary (no pool id, or a non-chain one) has the whole chain
+ * after it, a chain entry has whatever follows it. An invalid chain counts as
+ * none, the same as the dispatcher treats it.
+ */
+export function hasNextChainHop(raw: unknown, poolId: string | undefined): boolean {
+  const parsed = parseObserverFallbacks(raw);
+  if (!parsed.ok || parsed.entries.length === 0) return false;
+  if (!poolId?.startsWith(CHAIN_BREAKER_PREFIX)) return true;
+  const index = parsed.entries.findIndex(entry => entry.name === poolId.slice(CHAIN_BREAKER_PREFIX.length));
+  return index >= 0 && index < parsed.entries.length - 1;
+}
+
 export function observerFallbackBreakerKey(entry: ObserverFallbackEntry): QuotaProvider {
   return entry.kind === 'endpoint' ? `${CHAIN_BREAKER_PREFIX}${entry.name}` : entry.provider;
 }

@@ -3,6 +3,7 @@ import {
   buildKeyPool,
   resolvePoolKeys,
   retryPolicyForPool,
+  retryPolicyFor,
   clearKeyCooldown,
   KEY_COOLDOWN_MS,
   keyCooldownRemainingMs,
@@ -422,5 +423,24 @@ describe('withKeyPool', () => {
     const result = await withKeyPool({ poolId: 'gemini', keys: ['a', 'b'] }, async ({ key }) => key);
     expect(result).toBe('a');
     expect(keyCooldownRemainingMs('gemini', 'a')).toBe(0);
+  });
+});
+
+describe('retryPolicyFor', () => {
+  it('keeps a single key with no chain hop byte-identical', () => {
+    expect(retryPolicyFor(1, false)).toEqual({});
+  });
+
+  it('moves a rate limit or quota to the next chain hop instead of waiting in place', () => {
+    const kinds = retryPolicyFor(1, true).nonRetryableKinds ?? [];
+    expect(kinds).toContain('rate_limit');
+    expect(kinds).toContain('quota_exhausted');
+    expect(kinds).not.toContain('transient');
+  });
+
+  it('merges the pool rotation kinds without duplicates', () => {
+    const kinds = retryPolicyFor(3, true).nonRetryableKinds ?? [];
+    expect(new Set(kinds).size).toBe(kinds.length);
+    expect(kinds).toContain('auth_invalid');
   });
 });
