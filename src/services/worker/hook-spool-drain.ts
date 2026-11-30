@@ -4,7 +4,7 @@ import type { SessionStore } from '../sqlite/SessionStore.js';
 import { logger } from '../../utils/logger.js';
 import { ingestAdvisorCalls, ingestDeliverables, ingestObservation, ingestSessionEnd, ingestSubagentStop, ingestSummarize, requireIngestContext } from './http/shared.js';
 import { recordWorkStateInstruction, recordWorkStateMcp } from '../telemetry/work-state.js';
-import { isLiveObserverEvent, isExpiredObserverEvent } from '../../shared/observer-work-policy.js';
+import { isLiveObserverEvent } from '../../shared/observer-work-policy.js';
 
 const SAFETY_SWEEP_INTERVAL_MS = 30_000;
 
@@ -17,10 +17,6 @@ const SAFETY_SWEEP_INTERVAL_MS = 30_000;
  * point the entry is irrevocably accepted (see HookSpool.drain).
  */
 export async function ingestHookSpoolEntry(entry: HookSpoolEntry, markHandedOff: () => void): Promise<boolean | 'expired'> {
-  if (isLiveObserverEvent(entry.kind) && isExpiredObserverEvent(entry.enqueuedAtEpochMs)) {
-    logger.debug('HOOK', 'Skipped expired live observer handoff', { kind: entry.kind });
-    return true;
-  }
   switch (entry.kind) {
     case 'work_state_telemetry': {
       const { payload } = entry;

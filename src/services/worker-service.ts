@@ -23,6 +23,8 @@ import { runShutdownSequence, WORKER_GRACEFUL_SHUTDOWN_DEADLINE_BASE_MS, type Wo
 import { DATA_DIR, DB_PATH, USER_SETTINGS_PATH, ensurePrivateDir, paths } from '../shared/paths.js';
 import { HookSpool, migrateLegacySessionEndReplay } from '../shared/hook-spool.js';
 import { HookSpoolDrainer, hookSpoolConsumedMarkers } from './worker/hook-spool-drain.js';
+import { ObserverInputQueue } from '../shared/observer-input-queue.js';
+import { ObserverQueueDrainer, feedObserverQueueEntry, observerCaptureEnabledNow, recordObserverQueueHealth } from './worker/observer-queue-drain.js';
 import { pruneOldLogs } from './worker/log-retention.js';
 import { initializeDatabaseWithBusyRetry } from './worker/db-init-retry.js';
 import {
@@ -357,6 +359,8 @@ export class WorkerService implements WorkerRef {
   private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly hookSpool = new HookSpool();
   private readonly hookSpoolDrainer = new HookSpoolDrainer(this.hookSpool);
+  private readonly observerQueue = new ObserverInputQueue();
+  private observerQueueDrainer: ObserverQueueDrainer | null = null;
 
   private dbManager: DatabaseManager;
   private sessionManager: SessionManager;
@@ -417,7 +421,7 @@ export class WorkerService implements WorkerRef {
     });
 
     this.dbManager = new DatabaseManager();
-    this.sessionManager = new SessionManager(this.dbManager);
+    this.sessionManager = new SessionManager(this.dbManager, undefined, this.observerQueue);
     this.sseBroadcaster = new SSEBroadcaster();
     this.memoryFeedInvalidation = new MemoryFeedInvalidation(this.sseBroadcaster);
     this.memoryFeedInvalidation.start();
@@ -444,6 +448,15 @@ export class WorkerService implements WorkerRef {
     });
 
     this.sessionManager.setOnPendingMutate(() => this.broadcastProcessingStatus());
+    this.observerQueueDrainer = new ObserverQueueDrainer({
+      queue: this.observerQueue,
+      isLive: key => this.sessionManager.isDurableInputLive(key),
+      hasRoom: () => this.sessionManager.hasBufferRoom(),
+      captureEnabled: observerCaptureEnabledNow,
+      feed: feedObserverQueueEntry,
+      recordHealth: recordObserverQueueHealth,
+    });
+    this.sessionManager.setOnInputStored(() => this.observerQueueDrainer?.notifyStored());
 
     this.mcpClient = new Client({
       name: 'worker-search-proxy',
@@ -604,6 +617,9 @@ export class WorkerService implements WorkerRef {
         error instanceof Error ? error : new Error(String(error)));
     }
     this.hookSpoolDrainer.start();
+    // Observer inputs left on disk by an outage, a crash or a failed hook
+    // handoff: fed again oldest-first (observer-queue-drain.ts).
+    this.observerQueueDrainer?.start();
   }
 
   private startPendingSessionResume(sessionRoutes: SessionRoutes): void {
@@ -1710,6 +1726,7 @@ export class WorkerService implements WorkerRef {
         this.stopPluginCachePrune();
         this.stopAutoUpdateTimer();
         this.hookSpoolDrainer.stop();
+        this.observerQueueDrainer?.stop();
         // Stop the idle monitor before the drain: its own trigger has
         // already disarmed it, and a route- or signal-initiated drain must
         // not let a late tick fire into the sequence (it would be a guarded

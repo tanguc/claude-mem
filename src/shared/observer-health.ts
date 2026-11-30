@@ -76,6 +76,24 @@ export interface ObserverHealthState {
    * ledgers written by older builds. Never carries a key or a base URL.
    */
   observerChain?: ObserverChainState | null;
+  /**
+   * The durable observer queue (observer-input-queue.ts): inputs waiting for
+   * a provider, and inputs held (kept, never sent again automatically).
+   * Absent in ledgers written by older builds.
+   */
+  observerQueue?: ObserverQueueHealth | null;
+}
+
+export interface ObserverQueueHealth {
+  files: number;
+  bytes: number;
+  heldFiles: number;
+  heldBytes: number;
+  oldestEnqueuedAt: number | null;
+  /** Queue plus held/ above warnThresholdBytes. Reported only: nothing is deleted for size. */
+  overWarnThreshold: boolean;
+  warnThresholdBytes: number;
+  updatedAt: number;
 }
 
 /** One hop dispatch passed over, by its chain name (the primary is named by its provider). */
@@ -429,6 +447,24 @@ export function recordObserverChainState(
         updatedAt: chain.updatedAt,
       },
     }, filePath, prior);
+  });
+}
+
+/** Record the durable queue's size. Written only when a figure changes. */
+export function recordObserverQueueState(
+  queue: Omit<ObserverQueueHealth, 'updatedAt'>,
+  filePath: string = defaultHealthFilePath(),
+): void {
+  withLedgerLock(filePath, () => {
+    const prior = readObserverHealth(filePath) ?? EMPTY_STATE;
+    const current = prior.observerQueue;
+    if (current
+      && current.files === queue.files && current.bytes === queue.bytes
+      && current.heldFiles === queue.heldFiles && current.heldBytes === queue.heldBytes
+      && current.oldestEnqueuedAt === queue.oldestEnqueuedAt
+      && current.overWarnThreshold === queue.overWarnThreshold
+      && current.warnThresholdBytes === queue.warnThresholdBytes) return;
+    writeObserverHealth({ ...prior, observerQueue: { ...queue, updatedAt: Date.now() } }, filePath, prior);
   });
 }
 

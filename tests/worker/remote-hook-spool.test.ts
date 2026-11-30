@@ -86,10 +86,10 @@ describe('remote hook spool receipts', () => {
     expect(drains).toBe(0);
   });
 
-  it('acknowledges a stale legacy sender without starting inference or storing a payload', async () => {
+  it('takes an old event too: observer inputs no longer expire, and no hook spool payload is stored', async () => {
     expect((await send({ ...entry, enqueuedAtEpochMs: Date.now() - LIVE_OBSERVER_MAX_AGE_MS })).status).toBe(202);
-    expect(queueObservation).not.toHaveBeenCalled();
-    expect(startGenerator).not.toHaveBeenCalled();
+    expect(queueObservation).toHaveBeenCalledTimes(1);
+    expect(startGenerator).toHaveBeenCalledTimes(1);
     expect(await spool.entries()).toEqual([]);
   });
 

@@ -18,9 +18,9 @@ export interface GeneratorExitDependencies {
 }
 
 /**
- * End one observer generation. Quota/auth failures discard pending inputs;
- * only fresh activity may try again through provider admission. Other pauses
- * retain the bounded RAM buffer, never a durable inference queue.
+ * End one observer generation. Quota/auth failures drop pending inputs from
+ * RAM; their durable files stay queued (observer-input-queue.ts) and are fed
+ * again once a provider works. Other pauses retain the bounded RAM buffer.
  *
  * The idle-teardown and one-shot summary rescues below cover work that arrived
  * during a live generation. They do not reconstruct an old observer session.
@@ -51,7 +51,10 @@ export async function handleGeneratorExit(
     sessionManager.clearTransportResume?.(sessionDbId);
   }
   if (abortCategory === 'quota' || abortCategory === 'auth' || abortCategory === CAPTURE_DISABLED_ABORT_REASON) {
-    sessionManager.discardBufferedWork(sessionDbId);
+    // Only the RAM copy goes: queued inputs wait on disk for a provider, or
+    // are held when the user turned capture off.
+    if (abortCategory === CAPTURE_DISABLED_ABORT_REASON) sessionManager.discardBufferedWork(sessionDbId, 'observer_capture_disabled');
+    else sessionManager.discardBufferedWork(sessionDbId);
     session.pendingAgentId = null;
     session.pendingAgentType = null;
     session.paidSendBudget = undefined;

@@ -131,7 +131,8 @@ describe('observer invalid-output handling (Phase 3 recovery)', () => {
     const resetsBeforeSecondAnswer = resetSpy.mock.calls.length;
     await answer();
 
-    expect(confirmSpy).toHaveBeenCalledWith(2);
+    // Dropped from RAM, its inputs kept in held/: two paid sends are spent.
+    expect(confirmSpy).toHaveBeenCalledWith(2, { hold: 'paid_send_budget_spent' });
     expect(resetSpy.mock.calls.length).toBe(resetsBeforeSecondAnswer);
     expect(logger.error).toHaveBeenCalled();
     expect(sm.getMessageBuffer().getPendingCount(2)).toBe(0);

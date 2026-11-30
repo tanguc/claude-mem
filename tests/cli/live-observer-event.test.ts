@@ -8,6 +8,7 @@ import { logger } from '../../src/utils/logger.js';
 import { HookSpool } from '../../src/shared/hook-spool.js';
 import { spoolHookEvent, settleHookSpoolNudges } from '../../src/cli/spool-hook-event.js';
 import { parseHandoffTimeoutMs } from '../../src/cli/live-observer-event.js';
+import { ObserverInputQueue } from '../../src/shared/observer-input-queue.js';
 
 let dir: string;
 let previous: string | undefined;
@@ -37,7 +38,7 @@ describe('live observation handoff', () => {
     expect(new HookSpool().hasEntries()).toBe(false);
   });
 
-  it('skips a failed handoff and never replays it when the worker returns', async () => {
+  it('never resends a failed handoff itself, and leaves the input in the durable queue for the worker', async () => {
     const post = spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
     spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
     await settleHookSpoolNudges();
@@ -45,6 +46,32 @@ describe('live observation handoff', () => {
     await settleHookSpoolNudges();
     expect(post).toHaveBeenCalledTimes(1);
     expect(new HookSpool().hasEntries()).toBe(false);
+    const queued = await new ObserverInputQueue().index();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ kind: 'observation', contentSessionId: 's' });
+  });
+
+  it('writes the input to the durable queue before the handoff and sends its key', async () => {
+    let queuedAtPost = 0;
+    const post = spyOn(worker, 'workerHttpRequest').mockImplementation(async () => {
+      queuedAtPost = (await new ObserverInputQueue().index()).length;
+      return new Response('{}');
+    });
+    spoolHookEvent('file_edit', { contentSessionId: 's', platformSource: 'claude', toolName: 'Edit', toolUseId: 'e1' });
+    await settleHookSpoolNudges();
+    expect(queuedAtPost).toBe(1);
+    const body = JSON.parse(String(post.mock.calls[0][1]?.body));
+    const [entry] = await new ObserverInputQueue().index();
+    expect(body.observerQueueKey).toBe(entry.key);
+    expect(entry.key.startsWith('file_edit-')).toBe(true);
+  });
+
+  it('writes nothing to the local queue for a remote worker', async () => {
+    spyOn(settings, 'loadFromFileOnce').mockReturnValue({ CLAUDE_MEM_HOOK_SPOOL_TRANSPORT: 'remote', CLAUDE_MEM_WORKER_URL: 'https://worker.example', CLAUDE_MEM_WORKER_INGEST_TOKEN: '' } as any);
+    spyOn(worker, 'workerHttpRequest').mockImplementation(async () => new Response('{}'));
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
+    await settleHookSpoolNudges();
+    expect(await new ObserverInputQueue().index()).toHaveLength(0);
   });
 
   it('sends each tool field and summary text once, in the shape the worker route reads', async () => {
@@ -71,7 +98,7 @@ describe('live observation handoff', () => {
     const warn = spyOn(logger, 'warn').mockImplementation(() => {});
     spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
     await settleHookSpoolNudges();
-    expect(warn).toHaveBeenCalledWith('HOOK', 'Live observer handoff unavailable; skipped event', { kind: 'observation' });
+    expect(warn).toHaveBeenCalledWith('HOOK', 'Live observer handoff unavailable; the input stays queued on disk for the worker', { kind: 'observation' });
   });
 
   it('uses configured CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS for handoff deadline', async () => {

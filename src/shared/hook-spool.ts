@@ -13,7 +13,8 @@ import type { AgentRole, InstructionState, WorkStateOutcome } from './work-state
  *
  * Only metadata (advisor records, SessionEnd, deliverables, usage) is written
  * here. Observation/edit/summary shapes remain readable for upgrade cleanup.
- * Live observer inputs use the non-durable handoff instead. Metadata never waits
+ * Observer inputs take a live handoff and are kept durable in their own queue
+ * (observer-input-queue.ts), which reuses this file's key and layout. Metadata never waits
  * for the worker. The worker drains the directory in order (boot, a nudge from
  * the hook, an fs.watch of the directory, and a slow safety sweep).
  *

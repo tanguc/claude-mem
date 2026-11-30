@@ -5,8 +5,13 @@ import { remoteHookSpoolToken, usesRemoteHookSpool, REMOTE_SPOOL_PROTOCOL_VERSIO
 import { logger } from '../utils/logger.js';
 import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { deliverLiveObserverHandoff, LIVE_OBSERVER_HANDOFF_TIMEOUT_MS } from '../shared/live-observer-handoff.js';
+import { ObserverInputQueue, type ObserverQueuePayload } from '../shared/observer-input-queue.js';
 
-/** One live handoff, no disk outbox, background child, or delivery retry. */
+/**
+ * One live handoff, no background child or delivery retry. A local worker's
+ * input is first written to the durable observer queue, so a failed handoff
+ * leaves it on disk for the worker's drain instead of losing it.
+ */
 export { LIVE_OBSERVER_HANDOFF_TIMEOUT_MS };
 const handoffs = new Set<Promise<void>>();
 
@@ -30,11 +35,40 @@ export function parseHandoffTimeoutMs(raw: string | undefined): number {
   return parsed;
 }
 
-export function sendLiveObserverEvent(entry: HookSpoolEntry): string {
+/**
+ * Write-before-process on the hook side: the input goes to the durable queue
+ * before the worker is asked to take it. A remote worker cannot read this
+ * machine's queue, so remote transport writes nothing here (the worker queues
+ * the input when it receives it). Returns the key, or undefined.
+ */
+export function queueLiveObserverInput(entry: HookSpoolEntry, queue: ObserverInputQueue = new ObserverInputQueue()): string | undefined {
+  if (entry.kind !== 'observation' && entry.kind !== 'file_edit' && entry.kind !== 'summarize') return undefined;
+  const settings = loadFromFileOnce();
+  if (usesRemoteHookSpool(getWorkerHost(), settings.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, settings.CLAUDE_MEM_WORKER_URL)) return undefined;
+  try {
+    const { key, status } = queue.write(entry.kind, entry.payload as unknown as ObserverQueuePayload,
+      { enqueuedAtEpochMs: entry.enqueuedAtEpochMs });
+    // A held key is still sent: the worker skips a held input by its key.
+    return key;
+  } catch (error) {
+    logger.warn('HOOK', 'Could not write the observer input to the durable queue; handing it off without a disk copy', {
+      kind: entry.kind,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+}
+
+export function sendLiveObserverEvent(entry: HookSpoolEntry, observerQueueKey?: string): string {
   const receipt = remoteHookSpoolReceipt(entry);
-  const handoff = deliver(entry).catch(() => {
-    // An ambiguous handoff is never resent: the worker may already have it.
-    logger.warn('HOOK', 'Live observer handoff unavailable; skipped event', { kind: entry.kind });
+  const handoff = deliver(entry, observerQueueKey).catch(() => {
+    // An ambiguous handoff is never resent from here: the worker may already
+    // have it. With a queue file, the worker's drain finds it either way.
+    if (observerQueueKey) {
+      logger.warn('HOOK', 'Live observer handoff unavailable; the input stays queued on disk for the worker', { kind: entry.kind });
+    } else {
+      logger.warn('HOOK', 'Live observer handoff unavailable; skipped event', { kind: entry.kind });
+    }
   });
   handoffs.add(handoff);
   void handoff.finally(() => handoffs.delete(handoff));
@@ -45,7 +79,7 @@ export async function settleLiveObserverEvents(): Promise<void> {
   await Promise.all([...handoffs]);
 }
 
-async function deliver(entry: HookSpoolEntry): Promise<void> {
+async function deliver(entry: HookSpoolEntry, observerQueueKey?: string): Promise<void> {
   const settings = loadFromFileOnce();
   const handoffTimeoutMs = parseHandoffTimeoutMs(
     process.env.CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS ?? settings.CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS,
@@ -65,12 +99,12 @@ async function deliver(entry: HookSpoolEntry): Promise<void> {
     // copies too would double a large result past the worker's 5mb JSON cap.
     const { toolName, nativeToolName, toolInput, toolResponse, ...rest } = entry.payload;
     body = { ...rest, tool_name: toolName, native_tool_name: nativeToolName, tool_input: toolInput, tool_response: toolResponse,
-      enqueuedAtEpochMs: entry.enqueuedAtEpochMs };
+      enqueuedAtEpochMs: entry.enqueuedAtEpochMs, ...(observerQueueKey ? { observerQueueKey } : {}) };
   } else if (entry.kind === 'summarize') {
     path = '/api/sessions/summarize';
     const { lastAssistantMessage, ...rest } = entry.payload;
     body = { ...rest, last_assistant_message: lastAssistantMessage,
-      enqueuedAtEpochMs: entry.enqueuedAtEpochMs };
+      enqueuedAtEpochMs: entry.enqueuedAtEpochMs, ...(observerQueueKey ? { observerQueueKey } : {}) };
   } else {
     throw new Error(`Not a live observer event: ${entry.kind}`);
   }

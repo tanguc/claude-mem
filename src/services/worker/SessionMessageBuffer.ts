@@ -29,6 +29,26 @@ interface BufferedMessage {
   bufferedAt: number;
 }
 
+/**
+ * The durable observer queue behind this buffer (observer-input-queue.ts).
+ * The buffer is a bounded RAM window over it: each message that carries a
+ * `durableKey` has a file on disk, and the buffer reports what happens to it.
+ */
+export interface DurableInputSink {
+  /** Claimed into a batch: a send may follow. */
+  claimed(key: string): void;
+  /** The claim ended without a store; the message is pending again. */
+  released(key: string): void;
+  /** Left RAM without a store (cap, outage, session end): the file stays queued for re-feeding. */
+  dropped(key: string): void;
+  /** Its observation or summary is stored: the file goes. */
+  stored(key: string): void;
+  /** Kept on disk but never sent again automatically. */
+  held(key: string, reason: DurableHoldReason): void;
+}
+
+export type DurableHoldReason = 'paid_send_budget_spent' | 'observer_capture_disabled';
+
 export interface DrainOptions {
   sessionDbId: number;
   signal: AbortSignal;
@@ -45,24 +65,22 @@ export interface DrainOptions {
 }
 
 /**
- * Per-session in-RAM observation buffer. This replaces the durable
- * `pending_messages` SQLite queue (and the BullMQ engine that mirrored it).
+ * Per-session in-RAM observation buffer: the bounded window the generators
+ * claim from. It replaced the durable `pending_messages` SQLite queue, whose
+ * replays after a crash regenerated duplicate observations or looped (the
+ * retry storm).
  *
- * Why in-RAM and not durable: a buffered message is one tool-use fragment fed
- * to a stateful, non-deterministic reducer (the memory agent batches N
- * tool-uses into M observations using in-memory conversation context). The old
- * durable queue persisted the fragments but threw away the reducer state, so
- * "replaying" pending rows after a crash regenerated different/duplicate
- * observations or looped forever — that was the retry storm. The Claude Code
- * transcript JSONL is the real durable source of truth, and transcript replay
- * can support a separately specified recovery workflow. This buffer holds
- * only bounded live work: no processing state to resurrect on restart and
- * no durable backlog. If the worker dies, the buffer is gone.
+ * Durability now lives beside it, in the durable observer queue
+ * (observer-input-queue.ts): ingest writes each input to disk before it is
+ * buffered here, and the buffer tells the queue (DurableInputSink) when an
+ * input is stored, held, claimed or dropped. Dropping an input from RAM (caps,
+ * outages, session end) never loses it; the drain feeds it back later. The
+ * replay guards are the committed-tool-use receipts and the paid-send counts
+ * persisted per input, not this buffer.
  *
- * confirm()/resetClaimed() exist only as in-process control flow within a
- * single live generator pass (drop a stored batch; re-yield a batch that
- * couldn't be stored yet because the memory session id wasn't captured). They
- * never cross a process boundary.
+ * confirm()/resetClaimed() are in-process control flow within a single live
+ * generator pass (drop a stored batch; re-yield a batch that couldn't be
+ * stored yet because the memory session id wasn't captured).
  */
 export class SessionMessageBuffer {
   private readonly buffers = new Map<number, BufferedMessage[]>();
@@ -72,7 +90,25 @@ export class SessionMessageBuffer {
   /** Inputs discarded by expiry over this worker's lifetime (#6391). */
   private expiredInputCount = 0;
 
-  constructor(private readonly onMutate?: () => void) {}
+  /** Durable keys in RAM, so a re-feed or re-delivery of the same input is not buffered twice. */
+  private readonly liveKeys = new Set<string>();
+
+  constructor(
+    private readonly onMutate?: () => void,
+    private readonly sink?: DurableInputSink,
+  ) {}
+
+  /** True while the input with this durable key is in RAM (pending, claimed or parked). */
+  isLive(durableKey: string): boolean {
+    return this.liveKeys.has(durableKey);
+  }
+
+  /** Room for one more message in this session, and in the buffer as a whole. */
+  hasRoom(sessionDbId?: number): boolean {
+    if (this.totalBuffered() >= LIVE_OBSERVER_MAX_TOTAL_MESSAGES) return false;
+    return sessionDbId === undefined
+      || (this.buffers.get(sessionDbId)?.length ?? 0) < LIVE_OBSERVER_MAX_SESSION_MESSAGES;
+  }
 
   /** Total live inputs discarded by expiry, for the worker's status output. */
   getExpiredInputCount(): number {
@@ -87,6 +123,7 @@ export class SessionMessageBuffer {
    */
   enqueue(sessionDbId: number, message: PendingMessage, enqueuedAt = Date.now()): number {
     this.pruneExpired();
+    if (message.durableKey && this.liveKeys.has(message.durableKey)) return 0;
     const toolUseId = message.toolUseId;
     if (toolUseId) {
       const seen = this.getSeen(sessionDbId);
@@ -95,8 +132,9 @@ export class SessionMessageBuffer {
       }
     }
 
-    // Never build a catch-up obligation. Keep in-flight paid work intact;
-    // reject new work when this short-lived buffer is full.
+    // Keep in-flight paid work intact; reject new work when the RAM window is
+    // full. A message with a durable file waits on disk and is fed again as
+    // room frees up (observer-queue-drain.ts); one without is skipped.
     if ((this.buffers.get(sessionDbId)?.length ?? 0) >= LIVE_OBSERVER_MAX_SESSION_MESSAGES
       || this.totalBuffered() >= LIVE_OBSERVER_MAX_TOTAL_MESSAGES) {
       logger.debug('QUEUE', 'Live observer buffer full; skipping event', { sessionId: sessionDbId });
@@ -105,18 +143,30 @@ export class SessionMessageBuffer {
     if (toolUseId) this.getSeen(sessionDbId).add(toolUseId);
 
     const id = this.nextId++;
+    if (message.durableKey) this.liveKeys.add(message.durableKey);
     this.getList(sessionDbId).push({ id, message, claimed: false, parked: false, enqueuedAt, bufferedAt: Date.now() });
     this.onMutate?.();
     this.signal(sessionDbId);
     return id;
   }
 
-  /** Remove a stored message by id. Returns 1 if found, 0 otherwise. */
-  confirm(messageId: number): number {
+  /**
+   * Remove a finished message by id. Returns 1 if found, 0 otherwise.
+   * `stored` (the default) deletes its durable file; a hold reason keeps the
+   * file in held/ (the batch was answered but nothing could be stored, and
+   * its paid sends are spent).
+   */
+  confirm(messageId: number, disposition: 'stored' | { hold: DurableHoldReason } = 'stored'): number {
     for (const list of this.buffers.values()) {
       const idx = list.findIndex(m => m.id === messageId);
       if (idx !== -1) {
-        list.splice(idx, 1);
+        const [removed] = list.splice(idx, 1);
+        const key = removed.message.durableKey;
+        if (key) {
+          this.liveKeys.delete(key);
+          if (disposition === 'stored') this.sink?.stored(key);
+          else this.sink?.held(key, disposition.hold);
+        }
         this.onMutate?.();
         return 1;
       }
@@ -132,6 +182,7 @@ export class SessionMessageBuffer {
     for (const m of list) {
       if (m.claimed) {
         m.claimed = false;
+        if (m.message.durableKey) this.sink?.released(m.message.durableKey);
         reset++;
       }
     }
@@ -155,6 +206,7 @@ export class SessionMessageBuffer {
         m.parked = true;
         m.parkedClientAttemptId = clientAttemptId;
         m.claimed = false;
+        if (m.message.durableKey) this.sink?.held(m.message.durableKey, 'paid_send_budget_spent');
         parkedIds.push(m.id);
       }
     }
@@ -171,6 +223,7 @@ export class SessionMessageBuffer {
   /** Drop everything buffered for a session. */
   clear(sessionDbId: number): number {
     const cleared = this.buffers.get(sessionDbId)?.length ?? 0;
+    this.releaseFromRam(sessionDbId, this.buffers.get(sessionDbId) ?? []);
     this.buffers.delete(sessionDbId);
     // Mirror dispose(): drop the dedup set too. Otherwise a clear() not followed
     // by dispose() leaves seenToolUseIds intact, so a later enqueue carrying a
@@ -187,8 +240,9 @@ export class SessionMessageBuffer {
    * work already stored nor work just discarded can be enqueued and sent
    * again by a later hook or transcript replay (#5405).
    */
-  discardKeepingDedup(sessionDbId: number): number {
+  discardKeepingDedup(sessionDbId: number, holdReason?: DurableHoldReason): number {
     const discarded = this.buffers.get(sessionDbId)?.length ?? 0;
+    this.releaseFromRam(sessionDbId, this.buffers.get(sessionDbId) ?? [], holdReason);
     this.buffers.delete(sessionDbId);
     if (discarded > 0) this.onMutate?.();
     return discarded;
@@ -199,13 +253,14 @@ export class SessionMessageBuffer {
    * claimed evidence and every seen tool ID. Re-enabling capture does not
    * authorize another send of a completed, parked, or discarded event.
    */
-  clearUnclaimed(sessionDbId: number): number {
+  clearUnclaimed(sessionDbId: number, holdReason?: DurableHoldReason): number {
     const list = this.buffers.get(sessionDbId);
     if (!list) return 0;
     const kept = list.filter(message => message.claimed);
     const removed = list.filter(message => !message.claimed);
     const cleared = removed.length;
     if (cleared === 0) return 0;
+    this.releaseFromRam(sessionDbId, removed, holdReason);
 
     if (kept.length === 0) {
       this.buffers.delete(sessionDbId);
@@ -218,6 +273,7 @@ export class SessionMessageBuffer {
 
   /** Forget a session entirely (buffer, dedup set, event emitter). */
   dispose(sessionDbId: number): void {
+    this.releaseFromRam(sessionDbId, this.buffers.get(sessionDbId) ?? []);
     this.buffers.delete(sessionDbId);
     this.seenToolUseIds.delete(sessionDbId);
     this.events.get(sessionDbId)?.removeAllListeners();
@@ -332,6 +388,7 @@ export class SessionMessageBuffer {
     const message = { ...next.message, _persistentId: next.id, _originalTimestamp: next.enqueuedAt };
     if (!accepts(message)) return null;
     next.claimed = true;
+    if (next.message.durableKey) this.sink?.claimed(next.message.durableKey);
     this.onMutate?.();
     return message;
   }
@@ -343,6 +400,7 @@ export class SessionMessageBuffer {
     const next = list.find(m => !m.claimed && !m.parked);
     if (!next) return null;
     next.claimed = true;
+    if (next.message.durableKey) this.sink?.claimed(next.message.durableKey);
     this.onMutate?.();
     return next;
   }
@@ -353,12 +411,36 @@ export class SessionMessageBuffer {
     return total;
   }
 
-  /** Expire only unsent work. A paid request already in flight may finish. */
+  /**
+   * Messages leave RAM without a store. A durable one keeps its file: queued
+   * again for the drain, or held when `holdReason` says so. Its tool id leaves
+   * the dedup set, so the re-feed of that same file is admitted; the file key
+   * and the committed-tool-use receipts keep it from being stored twice.
+   * Parked messages were already held when they were parked.
+   */
+  private releaseFromRam(sessionDbId: number, messages: readonly BufferedMessage[], holdReason?: DurableHoldReason): void {
+    const seen = this.seenToolUseIds.get(sessionDbId);
+    for (const buffered of messages) {
+      const key = buffered.message.durableKey;
+      if (!key) continue;
+      this.liveKeys.delete(key);
+      if (buffered.parked) continue;
+      if (buffered.message.toolUseId) seen?.delete(buffered.message.toolUseId);
+      if (holdReason) this.sink?.held(key, holdReason);
+      else this.sink?.dropped(key);
+    }
+  }
+
+  /**
+   * Expire only unsent work without a durable file. A paid request already in
+   * flight may finish; a message with a durable file never expires (its input
+   * waits for a provider, however long that takes).
+   */
   private pruneExpired(): void {
     const cutoff = Date.now() - LIVE_OBSERVER_MAX_AGE_MS;
     let skipped = 0;
     for (const [sessionDbId, list] of this.buffers) {
-      const live = list.filter(message => message.claimed || message.bufferedAt > cutoff);
+      const live = list.filter(message => message.claimed || message.message.durableKey || message.bufferedAt > cutoff);
       skipped += list.length - live.length;
       if (live.length !== list.length) this.buffers.set(sessionDbId, live);
     }

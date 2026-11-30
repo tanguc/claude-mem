@@ -12,7 +12,7 @@ import { REMOTE_SPOOL_PROTOCOL_VERSION, REMOTE_SPOOL_TIMEOUT_MS, REMOTE_SPOOL_RE
   usesRemoteHookSpool, remoteHookSpoolToken } from '../shared/hook-spool-remote.js';
 import { logger } from '../utils/logger.js';
 import { isLiveObserverEvent } from '../shared/observer-work-policy.js';
-import { sendLiveObserverEvent, settleLiveObserverEvents } from './live-observer-event.js';
+import { queueLiveObserverInput, sendLiveObserverEvent, settleLiveObserverEvents } from './live-observer-event.js';
 import { normalizePlatformSource } from '../shared/platform-source.js';
 
 export const SPOOL_NUDGE_TIMEOUT_MS = 250;
@@ -217,15 +217,17 @@ export async function settleHookSpoolNudges(): Promise<void> {
 }
 
 /**
- * Compatibility entry point for hook capture. Inference inputs take a single
- * live handoff; only non-inference metadata goes to disk. hookCommand settles
+ * Compatibility entry point for hook capture. Inference inputs are written to
+ * the durable observer queue, then take a single live handoff; metadata goes
+ * to the hook spool. hookCommand settles
  * the handoff within 250 ms. Neither path starts a worker or waits for readiness.
  */
 export function spoolHookEvent<K extends HookSpoolKind>(kind: K, payload: HookSpoolPayloadByKind[K]): string {
   if (isLiveObserverEvent(kind)) {
-    return sendLiveObserverEvent({ kind, payload: {
+    const entry = { kind, payload: {
       ...payload, platformSource: normalizePlatformSource(payload.platformSource),
-    }, enqueuedAtEpochMs: Date.now() } as import('../shared/hook-spool.js').HookSpoolEntry);
+    }, enqueuedAtEpochMs: Date.now() } as import('../shared/hook-spool.js').HookSpoolEntry;
+    return sendLiveObserverEvent(entry, queueLiveObserverInput(entry));
   }
   const entryPath = new HookSpool().enqueue(kind as DurableHookSpoolKind, payload as HookSpoolPayloadByKind[DurableHookSpoolKind]);
   logger.debug('HOOK', 'Hook event spooled for the worker', { kind, entryPath });

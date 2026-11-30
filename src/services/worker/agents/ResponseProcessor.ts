@@ -985,7 +985,13 @@ export async function processAgentResponse(
         consecutiveContextOverflows: session.consecutiveContextOverflows,
       });
     }
-    await sessionManager.confirmClaimedMessages(session.sessionDbId);
+    // Nothing was stored for a dropped batch and its two paid sends are spent:
+    // keep its inputs in held/ rather than delete them or pay a third time.
+    if (answersQueuedWork) {
+      await sessionManager.confirmClaimedMessages(session.sessionDbId, { hold: 'paid_send_budget_spent' });
+    } else {
+      await sessionManager.confirmClaimedMessages(session.sessionDbId);
+    }
     session.earliestPendingTimestamp = null;
     return null;
   }

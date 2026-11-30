@@ -283,7 +283,8 @@ export class SessionRoutes extends BaseRouteHandler {
       // A request already in flight still needs its claimed messages to join
       // file evidence when the response returns. Drop only work that has not
       // been handed to a provider.
-      const discarded = this.sessionManager.getMessageBuffer().clearUnclaimed(sessionDbId);
+      // Queued inputs are kept in held/ (never sent unasked); the RAM copy goes.
+      const discarded = this.sessionManager.getMessageBuffer().clearUnclaimed(sessionDbId, 'observer_capture_disabled');
       if (discarded > 0) {
         logger.info('SESSION', 'Observer capture disabled; discarding buffered work without starting a provider', {
           sessionId: sessionDbId,
@@ -826,7 +827,7 @@ export class SessionRoutes extends BaseRouteHandler {
       toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
       orGenerationId: typeof or_generation_id === 'string' ? or_generation_id : (typeof orGenerationId === 'string' ? orGenerationId : undefined),
       orSessionId: typeof or_session_id === 'string' ? or_session_id : (typeof orSessionId === 'string' ? orSessionId : undefined),
-    });
+    }, { observerQueueKey: typeof req.body.observerQueueKey === 'string' ? req.body.observerQueueKey : undefined });
 
     if (!result.ok) {
       res.status(result.status ?? 500).json({ stored: false, reason: result.reason });
@@ -852,7 +853,7 @@ export class SessionRoutes extends BaseRouteHandler {
       observedModel,
       observedBilling,
       cwd,
-    }, this.ingestDeps());
+    }, this.ingestDeps(), { observerQueueKey: typeof req.body.observerQueueKey === 'string' ? req.body.observerQueueKey : undefined });
 
     if (outcome.status === 'unknown_session') {
       res.json({ status: 'skipped', reason: 'unknown_session' });

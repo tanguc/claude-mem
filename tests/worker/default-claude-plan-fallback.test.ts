@@ -430,7 +430,8 @@ describe('default Anthropic-plan fallback: unusable replies', () => {
     pinGatewayPrimary();
     setClaudeFallbackReadinessForTesting(() => false);
     const { sm, confirmSpy } = await answerTwice(302);
-    expect(confirmSpy).toHaveBeenCalledWith(302);
+    // Dropped from RAM, its inputs kept in held/: two paid sends are spent.
+    expect(confirmSpy).toHaveBeenCalledWith(302, { hold: 'paid_send_budget_spent' });
     expect(sm.getMessageBuffer().getPendingCount(302)).toBe(0);
     expect(getQuotaCooldown('openrouter')).toBeNull();
   });

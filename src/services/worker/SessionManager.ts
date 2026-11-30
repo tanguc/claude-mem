@@ -2,7 +2,8 @@ import { DatabaseManager } from './DatabaseManager.js';
 import { logger } from '../../utils/logger.js';
 import { redactForLog } from '../../utils/redaction.js';
 import type { ActiveSession, PendingMessage, PendingMessageWithId, ObservationData } from '../worker-types.js';
-import { SessionMessageBuffer } from './SessionMessageBuffer.js';
+import { SessionMessageBuffer, type DurableHoldReason, type DurableInputSink } from './SessionMessageBuffer.js';
+import type { ObserverInputQueue } from '../../shared/observer-input-queue.js';
 import { getSdkProcessForSession, ensureSdkProcessExit, getParkedSlotWaiterCount } from '../../supervisor/process-registry.js';
 import { getSupervisor } from '../../supervisor/index.js';
 import { telemetryBuffer } from '../telemetry/buffer.js';
@@ -54,7 +55,8 @@ export class SessionManager {
   private sessions: Map<number, ActiveSession> = new Map();
   private onPendingMutate?: () => void;
   private telegramWrapupFormatter: TelegramWrapupFormatter | null = null;
-  private readonly buffer = new SessionMessageBuffer(() => this.onPendingMutate?.());
+  private readonly buffer: SessionMessageBuffer;
+  private onInputStored?: () => void;
   private generatorStarter: ((sessionDbId: number, source: string) => void | Promise<void>) | null = null;
   private transportResumes = new Map<number, TransportResumeState>();
   private transportResumeReady: ReadyTransportResume[] = [];
@@ -69,8 +71,67 @@ export class SessionManager {
   constructor(
     dbManager: DatabaseManager,
     private readonly transportResumeClock: TransportResumeClock = defaultTransportResumeClock,
+    /** The durable observer queue; null runs the buffer RAM-only (tests, tools). */
+    private readonly observerQueue: ObserverInputQueue | null = null,
   ) {
     this.dbManager = dbManager;
+    this.buffer = new SessionMessageBuffer(() => this.onPendingMutate?.(), observerQueue ? this.durableSink(observerQueue) : undefined);
+  }
+
+  getObserverQueue(): ObserverInputQueue | null {
+    return this.observerQueue;
+  }
+
+  /** Called after a batch's result is stored: a provider works, so queued inputs can be fed again. */
+  setOnInputStored(cb: () => void): void {
+    this.onInputStored = cb;
+  }
+
+  isDurableInputLive(durableKey: string): boolean {
+    return this.buffer.isLive(durableKey);
+  }
+
+  hasBufferRoom(): boolean {
+    return this.buffer.hasRoom();
+  }
+
+  /** Each disk operation is best-effort: a failed write is logged by the queue and never stops the observer. */
+  private durableSink(queue: ObserverInputQueue): DurableInputSink {
+    const guard = (what: string, op: () => void) => {
+      try {
+        op();
+      } catch (error) {
+        logger.error('QUEUE', `Durable observer queue ${what} failed`, {},
+          error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    return {
+      claimed: key => guard('claim mark', () => queue.markInFlight(key)),
+      released: key => guard('claim release', () => queue.clearInFlight(key)),
+      dropped: key => guard('drop', () => queue.clearInFlight(key)),
+      stored: key => guard('removal', () => { queue.remove(key); }),
+      held: (key, reason) => guard('hold', () => { queue.hold(key, reason); }),
+    };
+  }
+
+  private durableInputsFor(sessionDbId: number): ActiveSession['durableInputs'] {
+    const queue = this.observerQueue;
+    if (!queue) return undefined;
+    return {
+      priorPaidSends: messageIds => this.buffer.getMessagesByIds(sessionDbId, [...messageIds])
+        .reduce((max, message) => Math.max(max, message.priorPaidSends ?? 0), 0),
+      recordPaidSend: (messageIds, spentPaidSends) => {
+        for (const message of this.buffer.getMessagesByIds(sessionDbId, [...messageIds])) {
+          if (!message.durableKey) continue;
+          try {
+            queue.recordPaidSends(message.durableKey, spentPaidSends);
+          } catch (error) {
+            logger.error('QUEUE', 'Could not persist a paid send of a queued observer input', { sessionId: sessionDbId },
+              error instanceof Error ? error : new Error(String(error)));
+          }
+        }
+      },
+    };
   }
 
   setOnPendingMutate(cb: () => void): void {
@@ -383,7 +444,8 @@ export class SessionManager {
       lastGeneratorActivity: Date.now(),  // Initialize for stale detection (Issue #1099)
       pendingAgentId: null,   // Subagent identity carried from the most recent claimed message
       pendingAgentType: null,
-      pausedReason: null
+      pausedReason: null,
+      durableInputs: this.durableInputsFor(sessionDbId),
     };
 
     logger.debug('SESSION', 'Creating new session object (memorySessionId cleared to prevent stale resume)', {
@@ -509,6 +571,7 @@ export class SessionManager {
       agentId: data.agentId,
       agentType: data.agentType,
       toolUseId: data.toolUseId,
+      ...(data.durableKey ? { durableKey: data.durableKey, priorPaidSends: data.priorPaidSends ?? 0 } : {}),
       // Bounded side references only; tool_input/tool_response stay text and
       // the durable identity lives in media_events, never this RAM buffer ID.
       ...(data.mediaRefs ? { mediaRefs: data.mediaRefs, mediaEventKey: data.mediaEventKey } : {}),
@@ -537,6 +600,7 @@ export class SessionManager {
     promptNumber?: number,
     enqueuedAtEpochMs?: number,
     cwd?: string,
+    durable?: { durableKey: string; priorPaidSends?: number },
   ): number {
     let session = this.sessions.get(sessionDbId);
     if (!session) {
@@ -547,6 +611,7 @@ export class SessionManager {
       type: 'summarize',
       prompt_number: promptNumber ?? session.lastPromptNumber,
       last_assistant_message: lastAssistantMessage,
+      ...(durable ? { durableKey: durable.durableKey, priorPaidSends: durable.priorPaidSends ?? 0 } : {}),
       // Carry the checkout like an observation does: the generator resolves
       // the host/project model from the message's cwd, and a summary-only turn
       // has no observation to inherit one from.
@@ -578,17 +643,22 @@ export class SessionManager {
       session.claimedMessageIds = [];
       session.earliestPendingTimestamp = null;
     }
-    return this.buffer.discardKeepingDedup(sessionDbId);
+    // Capture is off: queued inputs are kept in held/, never sent unasked.
+    return this.buffer.discardKeepingDedup(sessionDbId, 'observer_capture_disabled');
   }
 
-  /** Discard a session's buffered work without permitting old tool IDs to re-enter. */
-  discardBufferedWork(sessionDbId: number): number {
+  /**
+   * Discard a session's buffered work from RAM without permitting old tool IDs
+   * to re-enter. Inputs with a durable file stay queued on disk (or go to
+   * held/ with `holdReason`) and are fed again once a provider works.
+   */
+  discardBufferedWork(sessionDbId: number, holdReason?: DurableHoldReason): number {
     const session = this.sessions.get(sessionDbId);
     if (session) {
       session.claimedMessageIds = [];
       session.earliestPendingTimestamp = null;
     }
-    return this.buffer.discardKeepingDedup(sessionDbId);
+    return this.buffer.discardKeepingDedup(sessionDbId, holdReason);
   }
 
   async resetProcessingToPending(sessionDbId: number): Promise<number> {
@@ -602,12 +672,28 @@ export class SessionManager {
     return this.buffer.resetClaimed(sessionDbId);
   }
 
-  async confirmClaimedMessages(sessionDbId: number): Promise<number> {
+  /**
+   * The claimed batch is finished. By default its result is stored, so its
+   * durable files go; a hold disposition keeps them in held/ instead (answered
+   * without anything storable, paid sends spent).
+   */
+  async confirmClaimedMessages(
+    sessionDbId: number,
+    disposition: 'stored' | { hold: DurableHoldReason } = 'stored',
+  ): Promise<number> {
     const session = this.sessions.get(sessionDbId);
     const claimedIds = session?.claimedMessageIds ?? [];
     let confirmed = 0;
     for (const messageId of claimedIds) {
-      confirmed += this.buffer.confirm(messageId);
+      confirmed += this.buffer.confirm(messageId, disposition);
+    }
+    if (confirmed > 0 && disposition === 'stored') {
+      try {
+        this.onInputStored?.();
+      } catch (error) {
+        logger.warn('QUEUE', 'Stored-input listener failed', { sessionId: sessionDbId },
+          error instanceof Error ? error : new Error(String(error)));
+      }
     }
     if (session) {
       session.claimedMessageIds = [];
@@ -803,7 +889,9 @@ export class SessionManager {
   private disposeSessionBuffer(sessionDbId: number): void {
     const pendingCount = this.buffer.getPendingCount(sessionDbId);
     if (pendingCount > 0) {
-      logger.warn('SESSION', 'Discarding pending session messages', {
+      logger.warn('SESSION', this.observerQueue
+        ? 'Session ended with pending messages; their queued inputs stay on disk for re-feeding'
+        : 'Discarding pending session messages', {
         sessionId: sessionDbId,
         pendingCount,
       });

@@ -22,12 +22,17 @@ export class PaidSendBudget {
   readonly clientAttemptId = randomUUID();
   /** Every message id this batch carried at a send; they are parked together. */
   readonly batchMessageIds = new Set<number>();
-  private paidSendsSpent = 0;
+  private paidSendsSpent: number;
 
   constructor(
     readonly batchHeadMessageId: number,
     readonly maxPaidSends: number = DEFAULT_MAX_PAID_SENDS_PER_BATCH,
-  ) {}
+    /** Paid sends its inputs already made before a worker restart (durable observer queue). */
+    priorPaidSends: number = 0,
+    private readonly onPaidSend?: (budget: PaidSendBudget) => void,
+  ) {
+    this.paidSendsSpent = Math.max(0, priorPaidSends);
+  }
 
   get spentPaidSends(): number {
     return this.paidSendsSpent;
@@ -40,6 +45,12 @@ export class PaidSendBudget {
   /** Count one send that may have been billed (answered, ambiguous, or an output failure). */
   recordPaidSend(): void {
     this.paidSendsSpent += 1;
+    this.onPaidSend?.(this);
+  }
+
+  /** A message joining the batch carries paid sends from before a restart: never count fewer. */
+  raiseSpentTo(priorPaidSends: number): void {
+    if (priorPaidSends > this.paidSendsSpent) this.paidSendsSpent = priorPaidSends;
   }
 }
 
@@ -51,11 +62,20 @@ export class PaidSendBudget {
 export function paidSendBudgetForClaimedBatch(session: ActiveSession): PaidSendBudget | undefined {
   const batchHeadMessageId = session.claimedMessageIds[0];
   if (batchHeadMessageId === undefined) return undefined;
+  const durable = session.durableInputs;
   if (session.paidSendBudget?.batchHeadMessageId !== batchHeadMessageId) {
-    session.paidSendBudget = new PaidSendBudget(batchHeadMessageId);
+    session.paidSendBudget = new PaidSendBudget(
+      batchHeadMessageId,
+      DEFAULT_MAX_PAID_SENDS_PER_BATCH,
+      0,
+      durable ? budget => durable.recordPaidSend(budget.batchMessageIds, budget.spentPaidSends) : undefined,
+    );
   }
   for (const messageId of session.claimedMessageIds) {
     session.paidSendBudget.batchMessageIds.add(messageId);
   }
+  // Re-fed inputs carry the paid sends of the batch that carried them before a
+  // restart, so a crash never resets their budget.
+  if (durable) session.paidSendBudget.raiseSpentTo(durable.priorPaidSends(session.claimedMessageIds));
   return session.paidSendBudget;
 }

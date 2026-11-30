@@ -157,7 +157,8 @@ describe('SessionRoutes.ensureGeneratorRunning — empty-queue start gate (#3454
 
     await harness.routes.ensureGeneratorRunning(harness.session.sessionDbId, 'periodic-resume');
 
-    expect(harness.clearUnclaimed).toHaveBeenCalledWith(harness.session.sessionDbId);
+    // Capture off: the RAM copy goes, the queued inputs are held (never sent unasked).
+    expect(harness.clearUnclaimed).toHaveBeenCalledWith(harness.session.sessionDbId, 'observer_capture_disabled');
     expect(harness.pendingCount()).toBe(0);
     expect(providerSelections).toBe(0);
     expect(harness.openRouterStartSession).not.toHaveBeenCalled();

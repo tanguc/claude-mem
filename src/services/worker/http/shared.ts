@@ -26,7 +26,11 @@ import type { SpooledDeliverablesPayload } from '../../../shared/hook-spool.js';
 import { isInsideDeliverablesDir, resolveDeliverablesDir } from '../../../shared/deliverables.js';
 import { isPrivatePrompt } from '../../../shared/deliverables-transcript.js';
 import { statSync } from 'fs';
-import { isExpiredObserverEvent } from '../../../shared/observer-work-policy.js';
+import { DEFAULT_MAX_PAID_SENDS_PER_BATCH } from '../paid-send-budget.js';
+import {
+  isObserverQueueKey, observerQueueKeyFor, removeIfHeld,
+  type ObserverInputQueue, type ObserverQueueKind, type ObserverQueuePayload,
+} from '../../../shared/observer-input-queue.js';
 
 export interface IngestContext {
   sessionManager: SessionManager;
@@ -168,6 +172,89 @@ export function requireIngestContext(): IngestContext {
  */
 export interface IngestHandoff {
   markHandedOff?: () => void;
+  /**
+   * The input's key in the durable observer queue, when the caller already
+   * wrote it (the hook, before its handoff) or is re-feeding it from the queue.
+   * Without one, ingest computes the key and writes the file itself.
+   */
+  observerQueueKey?: string;
+  /** Paid sends the re-fed input's batch already made (observer-queue-drain.ts). */
+  priorPaidSends?: number;
+}
+
+interface DurableInput {
+  queue: ObserverInputQueue;
+  key: string;
+}
+
+/** The durable queue slot for this input, or null when the worker runs without the queue. */
+function durableInputFor(kind: ObserverQueueKind, payload: ObserverQueuePayload, handoff: IngestHandoff): DurableInput | null {
+  const queue = ctx?.sessionManager.getObserverQueue?.() ?? null;
+  if (!queue) return null;
+  return { queue, key: isObserverQueueKey(handoff.observerQueueKey) ? handoff.observerQueueKey : observerQueueKeyFor(kind, payload) };
+}
+
+/**
+ * Write the input before it is buffered (write-before-process). Returns the
+ * key and paid sends to carry on the buffered message, 'held' for an input kept
+ * out on purpose, or null when the disk refused: the input then runs RAM-only.
+ *
+ * An input already queued (a re-delivery, or the hook wrote it) keeps the paid
+ * sends its file records, counting a claim mark left by a dead worker as one,
+ * so arriving again never resets its budget; spent, it is held instead (D1).
+ */
+function writeDurableInput(
+  durable: DurableInput | null,
+  kind: ObserverQueueKind,
+  payload: ObserverQueuePayload,
+  enqueuedAtEpochMs: number | undefined,
+  handoffPriorPaidSends: number | undefined,
+): { durableKey: string; priorPaidSends: number } | 'held' | null {
+  if (!durable) return null;
+  try {
+    const { enqueuedAtEpochMs: _omit, ...stored } = payload as ObserverQueuePayload & { enqueuedAtEpochMs?: unknown };
+    const result = durable.queue.write(kind, stored as ObserverQueuePayload, { key: durable.key, enqueuedAtEpochMs });
+    if (result.status === 'held') return 'held';
+    let priorPaidSends = handoffPriorPaidSends ?? 0;
+    const sessionManager = ctx?.sessionManager;
+    if (result.status === 'exists' && !sessionManager?.isDurableInputLive?.(result.key)) {
+      const existing = durable.queue.read(result.key);
+      if (existing) {
+        const recorded = existing.paidSends + (existing.inFlightSinceEpochMs ? 1 : 0);
+        if (recorded > existing.paidSends) durable.queue.recordPaidSends(result.key, recorded);
+        priorPaidSends = Math.max(priorPaidSends, recorded);
+      }
+    }
+    if (priorPaidSends >= DEFAULT_MAX_PAID_SENDS_PER_BATCH) {
+      durable.queue.hold(result.key, 'paid_send_budget_spent');
+      return 'held';
+    }
+    return { durableKey: result.key, priorPaidSends };
+  } catch (error) {
+    logger.error('QUEUE', 'Could not write an observer input to the durable queue; it is buffered in RAM only', {
+      kind, key: durable.key,
+    }, error instanceof Error ? error : new Error(String(error)));
+    return null;
+  }
+}
+
+/** Skips that leave the input waiting on disk: it was not processed, nor deliberately left out. */
+const KEEP_QUEUED_SKIP_REASONS = new Set(['duplicate_or_live_buffer_limit', 'live_buffer_limit', 'committed_lookup_failed', 'held']);
+
+/**
+ * After ingest: a deliberate skip removes the file, capture turned off holds
+ * it, and anything that leaves the input unprocessed keeps it queued.
+ */
+function settleDurableInput(durable: DurableInput | null, skipReason: string | null): void {
+  if (!durable || skipReason === null || KEEP_QUEUED_SKIP_REASONS.has(skipReason)) return;
+  try {
+    if (!durable.queue.has(durable.key)) return;
+    if (skipReason === 'observer_disabled') durable.queue.hold(durable.key, 'observer_capture_disabled');
+    else durable.queue.remove(durable.key);
+  } catch (error) {
+    logger.warn('QUEUE', 'Could not settle a skipped observer input in the durable queue', { key: durable.key, skipReason },
+      error instanceof Error ? error : new Error(String(error)));
+  }
 }
 
 export type IngestResult =
@@ -232,6 +319,16 @@ export interface ObservationPayload {
 }
 
 export async function ingestObservation(payload: ObservationPayload, handoff: IngestHandoff = {}): Promise<IngestResult> {
+  const durable = durableInputFor('observation', payload as unknown as ObserverQueuePayload, handoff);
+  // A held input (budget spent, capture was off) is never processed again by a re-delivery.
+  if (durable && removeIfHeld(durable.queue, durable.key)) return { ok: true, status: 'skipped', reason: 'held' };
+  const result = await ingestObservationInput(payload, handoff, durable);
+  // ok:false keeps the file: the drain retries it.
+  settleDurableInput(durable, result.ok && 'status' in result ? result.reason : null);
+  return result;
+}
+
+async function ingestObservationInput(payload: ObservationPayload, handoff: IngestHandoff, durable: DurableInput | null): Promise<IngestResult> {
   if (isRecursiveMemoryTool(payload.toolName)) {
     return { ok: true, status: 'skipped', reason: 'memory_retrieval' };
   }
@@ -485,9 +582,10 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     }
   }
 
-  if (payload.enqueuedAtEpochMs !== undefined && isExpiredObserverEvent(payload.enqueuedAtEpochMs)) {
-    return { ok: true, status: 'skipped', reason: 'expired_live_capture' };
-  }
+  // Write-before-process. No age limit: an input waits on disk for a
+  // provider however long an outage lasts.
+  const queued = writeDurableInput(durable, 'observation', payload as unknown as ObserverQueuePayload, payload.enqueuedAtEpochMs, handoff.priorPaidSends);
+  if (queued === 'held') return { ok: true, status: 'skipped', reason: 'held' };
   const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
@@ -512,6 +610,7 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     toolUseId: typeof payload.toolUseId === 'string' ? payload.toolUseId : undefined,
     ...(media.refs.length ? { mediaRefs: media.refs, mediaEventKey: media.eventKey } : {}),
     ...(media.failures.length ? { mediaFailures: media.failures } : {}),
+    ...(queued ?? {}),
   }, payload.enqueuedAtEpochMs);
   if (queuedMessageId === 0) return { ok: true, status: 'skipped', reason: 'duplicate_or_live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
@@ -552,6 +651,26 @@ export async function ingestSummarize(
   payload: SummarizePayload,
   deps: IngestContext = requireIngestContext(),
   handoff: IngestHandoff = {},
+): Promise<SessionIngestOutcome> {
+  const queue = deps.sessionManager.getObserverQueue?.() ?? null;
+  const durable: DurableInput | null = queue ? {
+    queue,
+    key: isObserverQueueKey(handoff.observerQueueKey)
+      ? handoff.observerQueueKey
+      : observerQueueKeyFor('summarize', payload as unknown as ObserverQueuePayload),
+  } : null;
+  if (durable && removeIfHeld(durable.queue, durable.key)) return { status: 'skipped', reason: 'held' };
+  const outcome = await ingestSummarizeInput(payload, deps, handoff, durable);
+  // unknown_session keeps the file: the drain retries it through the grace window.
+  settleDurableInput(durable, outcome.status === 'skipped' ? outcome.reason : null);
+  return outcome;
+}
+
+async function ingestSummarizeInput(
+  payload: SummarizePayload,
+  deps: IngestContext,
+  handoff: IngestHandoff,
+  durable: DurableInput | null,
 ): Promise<SessionIngestOutcome> {
   const { sessionManager, dbManager, eventBroadcaster, ensureGeneratorRunning } = deps;
   const { contentSessionId, platformSource, observedModel, observedBilling } = payload;
@@ -617,10 +736,10 @@ export async function ingestSummarize(
   const cleanedLastAssistantMessage = payload.lastAssistantMessage
     ? stripMemoryTags(String(payload.lastAssistantMessage))
     : payload.lastAssistantMessage;
-  if (payload.enqueuedAtEpochMs !== undefined && isExpiredObserverEvent(payload.enqueuedAtEpochMs)) {
-    return { status: 'skipped', reason: 'expired_live_capture' };
-  }
-  const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd);
+  const queued = writeDurableInput(durable, 'summarize', payload as unknown as ObserverQueuePayload, payload.enqueuedAtEpochMs, handoff.priorPaidSends);
+  if (queued === 'held') return { status: 'skipped', reason: 'held' };
+  const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd,
+    queued ?? undefined);
   if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();

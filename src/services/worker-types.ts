@@ -156,6 +156,16 @@ export interface ActiveSession {
    */
   paidSendBudget?: PaidSendBudget;
   /**
+   * Links the batch budget to the durable observer queue
+   * (observer-input-queue.ts): seeds a new budget with the paid sends its
+   * inputs already made before a restart, and persists each paid send.
+   * Absent when the worker runs without the durable queue.
+   */
+  durableInputs?: {
+    priorPaidSends(messageIds: readonly number[]): number;
+    recordPaidSend(messageIds: ReadonlySet<number>, spentPaidSends: number): void;
+  };
+  /**
    * The delayed resume a response stall scheduled. Any generator start cancels
    * it and session teardown clears it, so a stale timer never restarts a
    * session a newer generation paused, or one that is gone.
@@ -278,6 +288,10 @@ export interface PendingMessage {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  /** The input's file in the durable observer queue; absent when it could not be written. */
+  durableKey?: string;
+  /** Paid sends this input's batch made before it was re-fed from the queue. */
+  priorPaidSends?: number;
 }
 
 export interface PendingMessageWithId extends PendingMessage {
@@ -297,6 +311,8 @@ export interface ObservationData {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  durableKey?: string;
+  priorPaidSends?: number;
 }
 
 export interface SSEEvent {
