@@ -65,6 +65,7 @@
     "plugin/sqlite",
     "plugin/skills",
     "plugin/ui",
+    "plugin/vendor",
     "openclaw",
     "omp",
     "hermes",

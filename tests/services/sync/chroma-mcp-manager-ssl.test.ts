@@ -221,4 +221,23 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
     expect(ChromaMcpManager.getRemoteAuthEnv({ CLAUDE_MEM_CHROMA_MODE: 'remote' })).toEqual({});
   });
 
+  it('launches the vendored patched chroma-mcp wheel when it sits next to the bundle', () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-vendor-'));
+    try {
+      const scriptDir = path.join(root, 'scripts');
+      fs.mkdirSync(scriptDir);
+      expect(ChromaMcpManager.resolveChromaMcpSource(scriptDir)).toBe('chroma-mcp==0.2.6');
+      fs.mkdirSync(path.join(root, 'vendor'));
+      const wheel = path.join(root, 'vendor', 'chroma_mcp-0.2.6+claudemem1-py3-none-any.whl');
+      fs.writeFileSync(wheel, '');
+      expect(ChromaMcpManager.resolveChromaMcpSource(scriptDir)).toBe(path.join(scriptDir, '..', 'vendor', 'chroma_mcp-0.2.6+claudemem1-py3-none-any.whl'));
+      expect(ChromaMcpManager.resolveChromaMcpSource('')).toBe('chroma-mcp==0.2.6');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });

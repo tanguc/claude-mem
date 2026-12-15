@@ -1,0 +1,21 @@
+--- a/src/chroma_mcp/server.py	2020-02-02 01:00:00
++++ b/src/chroma_mcp/server.py	2026-12-15 22:56:02
+@@ -362,7 +362,7 @@
+         collection = client.get_or_create_collection(collection_name)
+         
+         # Check for duplicate IDs
+-        existing_ids = collection.get(include=[])["ids"]
++        existing_ids = collection.get(ids=ids, include=[])["ids"]
+         duplicate_ids = [id for id in ids if id in existing_ids]
+         
+         if duplicate_ids:
+--- a/pyproject.toml	2020-02-02 01:00:00
++++ b/pyproject.toml	2026-12-15 22:56:02
+@@ -1,6 +1,6 @@
+ [project]
+ name = "chroma-mcp"
+-version = "0.2.6"
++version = "0.2.6+claudemem1"
+ description = "Chroma MCP Server - Vector Database Integration for LLM Applications"
+ readme = "README.md"
+ requires-python = ">=3.10"

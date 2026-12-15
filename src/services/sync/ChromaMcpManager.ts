@@ -129,6 +129,12 @@ const DEFAULT_MAX_PENDING_MUTATIONS = 5_000;
 const CHROMA_MUTATION_TOOL_PATTERN = /^chroma_(?:add|create|delete|modify|update|upsert)_/;
 
 const CHROMA_MCP_PINNED_VERSION = '0.2.6';
+// chroma-mcp 0.2.6 with one line changed (plugin/vendor/*.patch): stock
+// chroma_add_documents fetches every id in the collection to look for
+// duplicates before each add. On a remote server that is a full id download
+// per add, ~5 s on a 720K-document collection, which stretched a backfill
+// into days. The patched build asks only for the ids being added.
+const CHROMA_MCP_PATCHED_WHEEL = `chroma_mcp-${CHROMA_MCP_PINNED_VERSION}+claudemem1-py3-none-any.whl`;
 // chroma-mcp 0.2.6 chroma_list_collections returns this lone name when the
 // database has no collections (chroma_mcp/server.py).
 const CHROMA_NO_COLLECTIONS_SENTINEL = '__NO_COLLECTIONS_FOUND__';
@@ -1168,9 +1174,23 @@ export class ChromaMcpManager {
       '--python', pythonVersion,
       ...depOverrideFlags,
       ...(excludeNewer ? ['--exclude-newer', excludeNewer] : []),
-      '--from', `chroma-mcp==${CHROMA_MCP_PINNED_VERSION}`,
+      '--from', ChromaMcpManager.resolveChromaMcpSource(),
       'chroma-mcp',
     ];
+  }
+
+  /**
+   * The uvx --from source: the patched wheel shipped in plugin/vendor when it
+   * sits next to the bundle (plugin/scripts), else the PyPI pin.
+   */
+  static resolveChromaMcpSource(
+    scriptDir: string = typeof __dirname !== 'undefined' ? __dirname : ''
+  ): string {
+    if (scriptDir) {
+      const wheel = path.join(scriptDir, '..', 'vendor', CHROMA_MCP_PATCHED_WHEEL);
+      if (fs.existsSync(wheel)) return wheel;
+    }
+    return `chroma-mcp==${CHROMA_MCP_PINNED_VERSION}`;
   }
 
   /**
