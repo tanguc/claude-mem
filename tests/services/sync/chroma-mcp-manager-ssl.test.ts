@@ -19,7 +19,7 @@ const realChildProcess = require('node:child_process');
 
 let currentSettings: Record<string, string> = {};
 
-let capturedTransportOpts: { command: string; args: string[] } | null = null;
+let capturedTransportOpts: { command: string; args: string[]; env?: Record<string, string> } | null = null;
 
 class FakeChildProcess extends EventEmitter {
   pid = 200_000;
@@ -44,8 +44,8 @@ mock.module('@modelcontextprotocol/sdk/client/stdio.js', () => ({
   StdioClientTransport: class FakeTransport {
     onclose: (() => void) | null = null;
     stderr = new PassThrough();
-    constructor(opts: { command: string; args: string[] }) {
-      capturedTransportOpts = { command: opts.command, args: opts.args };
+    constructor(opts: { command: string; args: string[]; env?: Record<string, string> }) {
+      capturedTransportOpts = { command: opts.command, args: opts.args, env: opts.env };
     }
     async close() {}
   },
@@ -194,6 +194,31 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
     expectLauncherPrefixBeforeMode(args, 'persistent');
     expect(args).toContain('--client-type');
     expect(args[args.indexOf('--client-type') + 1]).toBe('persistent');
+  });
+
+  it('sends the remote API key as X-Chroma-Token env auth, never as --api-key', async () => {
+    currentSettings = {
+      CLAUDE_MEM_CHROMA_MODE: 'remote',
+      CLAUDE_MEM_CHROMA_SSL: 'true',
+      CLAUDE_MEM_CHROMA_API_KEY: 'test-token',
+    };
+
+    await mgr.callTool('chroma_list_collections', {});
+
+    expect(capturedTransportOpts).not.toBeNull();
+    expect(capturedTransportOpts!.args).not.toContain('--api-key');
+    expect(capturedTransportOpts!.args).not.toContain('test-token');
+    expect(capturedTransportOpts!.env).toMatchObject({
+      CHROMA_CLIENT_AUTH_PROVIDER: 'chromadb.auth.token_authn.TokenAuthClientProvider',
+      CHROMA_CLIENT_AUTH_CREDENTIALS: 'test-token',
+      CHROMA_AUTH_TOKEN_TRANSPORT_HEADER: 'X-Chroma-Token',
+    });
+  });
+
+  it('adds no Chroma auth env in local mode or without a key', () => {
+    expect(ChromaMcpManager.getRemoteAuthEnv({ CLAUDE_MEM_CHROMA_MODE: 'local', CLAUDE_MEM_CHROMA_API_KEY: 'k' })).toEqual({});
+    expect(ChromaMcpManager.getRemoteAuthEnv({ CLAUDE_MEM_CHROMA_MODE: 'remote', CLAUDE_MEM_CHROMA_API_KEY: ' ' })).toEqual({});
+    expect(ChromaMcpManager.getRemoteAuthEnv({ CLAUDE_MEM_CHROMA_MODE: 'remote' })).toEqual({});
   });
 
 });

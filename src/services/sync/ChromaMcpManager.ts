@@ -819,8 +819,10 @@ export class ChromaMcpManager {
       const chromaSsl = settings.CLAUDE_MEM_CHROMA_SSL === 'true';
       const chromaTenant = settings.CLAUDE_MEM_CHROMA_TENANT || 'default_tenant';
       const chromaDatabase = settings.CLAUDE_MEM_CHROMA_DATABASE || 'default_database';
-      const chromaApiKey = settings.CLAUDE_MEM_CHROMA_API_KEY || '';
 
+      // No --api-key: chroma-mcp's http client ignores it (only its cloud client
+      // reads it). The key reaches chroma-mcp through getRemoteAuthEnv instead,
+      // which also keeps it out of the process list.
       const args = [
         ...launcherPrefix,
         '--client-type', 'http',
@@ -836,10 +838,6 @@ export class ChromaMcpManager {
 
       if (chromaDatabase !== 'default_database') {
         args.push('--database', chromaDatabase);
-      }
-
-      if (chromaApiKey) {
-        args.push('--api-key', chromaApiKey);
       }
 
       return args;
@@ -2852,8 +2850,30 @@ export class ChromaMcpManager {
     return baseEnv;
   }
 
+  /**
+   * Token auth for a remote Chroma server. chroma-mcp builds its http client from
+   * chromadb Settings, which read these env vars; the token goes in X-Chroma-Token,
+   * the header Chroma Cloud uses too. Empty outside remote mode or without a key.
+   */
+  static getRemoteAuthEnv(
+    settings: { CLAUDE_MEM_CHROMA_MODE?: string; CLAUDE_MEM_CHROMA_API_KEY?: string }
+  ): Record<string, string> {
+    const apiKey = settings.CLAUDE_MEM_CHROMA_API_KEY?.trim();
+    if (settings.CLAUDE_MEM_CHROMA_MODE !== 'remote' || !apiKey) {
+      return {};
+    }
+    return {
+      CHROMA_CLIENT_AUTH_PROVIDER: 'chromadb.auth.token_authn.TokenAuthClientProvider',
+      CHROMA_CLIENT_AUTH_CREDENTIALS: apiKey,
+      CHROMA_AUTH_TOKEN_TRANSPORT_HEADER: 'X-Chroma-Token'
+    };
+  }
+
   private getSpawnEnv(preflightEnv?: Record<string, string>): Record<string, string> {
-    const baseEnv = preflightEnv ? { ...preflightEnv } : ChromaMcpManager.getUvxPreflightEnv();
+    const baseEnv = {
+      ...(preflightEnv ? preflightEnv : ChromaMcpManager.getUvxPreflightEnv()),
+      ...ChromaMcpManager.getRemoteAuthEnv(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))
+    };
 
     const combinedCertPath = this.getCombinedCertPath();
     if (!combinedCertPath) {
