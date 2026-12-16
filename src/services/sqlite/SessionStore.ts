@@ -20,7 +20,8 @@ import {
 import type { ObservationSearchResult, SessionSummarySearchResult } from './types.js';
 import { computeObservationContentHash, computeLegacyObservationContentHash, computeObservationDetailsHash, hasStorableTitle, type ObservationDetails } from './observations/store.js';
 import { parseFileList, replaceObservationFileIndex } from './observations/files.js';
-import { createLlmCallsSchema, insertLlmCall, INSERT_LLM_CALL_SQL, pruneLlmCalls, summarizeLlmCalls, type LlmUsageReport, type LlmUsageWindow } from './llm-calls.js';
+import { createLlmCallsSchema, insertLlmCall, INSERT_LLM_CALL_SQL, listLlmCallSamples, pruneLlmCalls, summarizeLlmCalls, type LlmUsageReport, type LlmUsageWindow } from './llm-calls.js';
+import type { LlmCallSample } from '../worker/worker-metrics.js';
 import type { LlmCallRecord } from '../worker/llm-call-ledger.js';
 import { seedReinforcement, reinforceObservation } from '../reinforcement/persist.js';
 import {
@@ -380,6 +381,11 @@ export class SessionStore {
   /** GET /api/llm-usage: the ledger summed over a window. */
   getLlmUsage(window: LlmUsageWindow, nowMs: number = Date.now()): LlmUsageReport {
     return summarizeLlmCalls(this.db, window, nowMs);
+  }
+
+  /** GET /api/metrics: the ledger's calls in [since, until], for `llm.call` latency. */
+  getLlmCallSamples(sinceMs: number, untilMs: number): LlmCallSample[] {
+    return listLlmCallSamples(this.db, sinceMs, untilMs);
   }
 
   /**

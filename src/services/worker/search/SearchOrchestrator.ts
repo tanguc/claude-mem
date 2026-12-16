@@ -16,6 +16,7 @@ import type {
 import { SEARCH_CATEGORIES, SEARCH_CONSTANTS, isCategoryRequested } from './types.js';
 import { ChromaUnavailableError } from './errors.js';
 import { projectReadKeysFor } from './project-where-filter.js';
+import { timeLatency } from '../worker-metrics.js';
 import { AppError } from '../../server/ErrorHandler.js';
 import { logger } from '../../../utils/logger.js';
 import { normalizePlatformSource } from '../../../shared/platform-source.js';
@@ -101,7 +102,8 @@ export class SearchOrchestrator {
   /** Shared semantic candidate selection; callers retain their own fallback/formatting. */
   async searchChroma(options: StrategySearchOptions): Promise<StrategySearchResult> {
     if (!this.chromaStrategy) throw new Error('Chroma is not configured');
-    return await this.chromaStrategy.search(options);
+    const strategy = this.chromaStrategy;
+    return await timeLatency('search.semantic', () => strategy.search(options));
   }
 
   private async executeWithFallback(

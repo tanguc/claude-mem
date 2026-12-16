@@ -344,6 +344,17 @@ export const ChromaSyncState = {
     return this.get(project).pending?.[kind] ?? [];
   },
 
+  /** Rows waiting on Chroma across every project: pending writes plus pending row deletes. */
+  countPendingRows(): number {
+    let total = 0;
+    for (const marks of Object.values(load())) {
+      total += (marks.pending?.observations?.length ?? 0)
+        + (marks.pending?.summaries?.length ?? 0)
+        + (marks.pending?.prompts?.length ?? 0);
+    }
+    return total + (pendingDeletesCache?.length ?? 0);
+  },
+
   /**
    * Unfinished post-delete cleanups, oldest first. They are retried by the
    * next backfill sweep, the same pass that drains pending writes.

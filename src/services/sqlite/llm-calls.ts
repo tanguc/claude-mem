@@ -1,5 +1,6 @@
 import type { Database, Statement } from 'bun:sqlite';
 import type { LlmCallRecord } from '../worker/llm-call-ledger.js';
+import type { LlmCallSample } from '../worker/worker-metrics.js';
 
 /**
  * llm_calls (v76): the LLM call ledger, one metadata row per outbound LLM
@@ -306,4 +307,14 @@ export function summarizeLlmCalls(db: Database, window: LlmUsageWindow, nowMs: n
     byProvider: groups(byProvider),
     series,
   };
+}
+
+/** GET /api/metrics `llm.call`: time, outcome and latency of each call in [since, until]. */
+export function listLlmCallSamples(db: Database, sinceMs: number, untilMs: number): LlmCallSample[] {
+  const rows = db.prepare(`
+    SELECT occurred_at_epoch, outcome, latency_ms
+    FROM llm_calls
+    WHERE occurred_at_epoch >= ? AND occurred_at_epoch <= ?
+  `).all(sinceMs, untilMs) as Array<{ occurred_at_epoch: number; outcome: string; latency_ms: number | null }>;
+  return rows.map(row => ({ occurredAtEpochMs: row.occurred_at_epoch, ok: row.outcome === 'ok', latencyMs: row.latency_ms }));
 }

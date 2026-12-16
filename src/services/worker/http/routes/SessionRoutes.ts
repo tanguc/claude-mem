@@ -7,6 +7,7 @@ import { requireLocalhost } from '../middleware.js';
 import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import { logger } from '../../../../utils/logger.js';
 import { logChromaWriteFailure } from '../../search/errors.js';
+import { timedHandler } from '../../worker-metrics.js';
 import { stripMemoryTags, isCodexInternalPrompt, isGrokBotInternalPrompt, isInternalProtocolPayload } from '../../../../utils/tag-stripping.js';
 import { SessionManager } from '../../SessionManager.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
@@ -790,7 +791,7 @@ export class SessionRoutes extends BaseRouteHandler {
     cwd: z.string().optional(),
   }).passthrough();
 
-  private handleObservationsByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+  private handleObservationsByClaudeId = this.wrapHandler(timedHandler('hook.ingest', async (req: Request, res: Response): Promise<void> => {
     const {
       contentSessionId,
       tool_name,
@@ -840,9 +841,9 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     res.json({ status: 'queued' });
-  });
+  }));
 
-  private handleSummarizeByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+  private handleSummarizeByClaudeId = this.wrapHandler(timedHandler('hook.ingest', async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId, last_assistant_message, agentId, observedModel, observedBilling, cwd } = req.body;
     const outcome = await ingestSummarize({
       contentSessionId,
@@ -864,7 +865,7 @@ export class SessionRoutes extends BaseRouteHandler {
       return;
     }
     res.json({ status: 'queued' });
-  });
+  }));
 
   private handleSessionEnd = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const outcome = await ingestSessionEnd({

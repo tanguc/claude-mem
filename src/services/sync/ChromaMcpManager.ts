@@ -21,6 +21,7 @@ import { getSupervisor } from '../../supervisor/index.js';
 import { captureProcessName, captureProcessStartToken, isSameProcess, isSameProcessName, isSameProcessStartToken, isPidAlive, normalizeProcessName } from '../../supervisor/process-registry.js';
 import { clearDependencyStatus, recordChromaVectorSearchUnavailable, recordUvxVectorSearchUnavailable } from '../../shared/dependency-health.js';
 import { ChromaDeleteOutcomeUnknownError, ChromaUnavailableError } from '../worker/search/errors.js';
+import { chromaLatencyOp, timeLatency } from '../worker/worker-metrics.js';
 import type { ChromaCollectionDrop } from './ChromaSync.js';
 
 const execFileAsync = promisify(execFile);
@@ -752,6 +753,15 @@ export class ChromaMcpManager {
       // captured PID — best-effort; pgrep returns nothing if everything
       // already exited (#2313).
       this.scheduleUnexpectedCloseCleanup(currentTracked, writerLock);
+    };
+  }
+
+  /** Connection state for GET /api/metrics. */
+  getConnectionHealth(): { connected: boolean; consecutiveFailures: number; lastFailureAt: number | null } {
+    return {
+      connected: this.connected && this.client !== null,
+      consecutiveFailures: this.consecutiveConnectionFailures,
+      lastFailureAt: this.lastConnectionFailureTimestamp > 0 ? this.lastConnectionFailureTimestamp : null,
     };
   }
 
@@ -1643,6 +1653,19 @@ export class ChromaMcpManager {
       }
       throw error;
     }
+    // Timed from here: connect, backoff and mutation queue waits are not part of the call.
+    return timeLatency(
+      chromaLatencyOp(toolName, ChromaMcpManager.isMutationTool(toolName)),
+      () => this.sendConnectedToolCall(toolName, toolArguments, callGeneration, ownsCancelledStdinProbe),
+    );
+  }
+
+  private async sendConnectedToolCall(
+    toolName: string,
+    toolArguments: Record<string, unknown>,
+    callGeneration: number,
+    ownsCancelledStdinProbe: boolean,
+  ): Promise<unknown> {
     const callTransport = this.transport;
     const isMutation = ChromaMcpManager.isMutationTool(toolName);
 

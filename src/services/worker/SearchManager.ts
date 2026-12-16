@@ -30,6 +30,7 @@ import { ResultFormatter } from './search/ResultFormatter.js';
 import { ChromaUnavailableError } from './search/errors.js';
 import { buildProjectWhereFilter, projectReadKeysFor } from './search/project-where-filter.js';
 import { scopeRowIdsFor } from './search/scope-row-ids.js';
+import { recordLatency } from './worker-metrics.js';
 
 /**
  * Ceiling for `depth_before` / `depth_after` on the timeline route. Every unit
@@ -597,6 +598,8 @@ export class SearchManager {
 
         // As on the Chroma-less path below: a keyword search that fails too
         // leaves an empty answer, not a failed request.
+        const fallbackStartedAt = performance.now();
+        let fallbackOk = true;
         try {
           if (searchObservations) {
             observations = this.contextReader
@@ -614,9 +617,11 @@ export class SearchManager {
               : this.sessionSearch.searchUserPrompts(query, options);
           }
         } catch (ftsError) {
+          fallbackOk = false;
           const ftsErrorObject = ftsError instanceof Error ? ftsError : new Error(String(ftsError));
           logger.error('WORKER', 'FTS5 fallback search failed after a Chroma error', {}, ftsErrorObject);
         }
+        recordLatency('search.keyword_fallback', performance.now() - fallbackStartedAt, fallbackOk);
       }
 
       // Only a failed semantic search should trigger the Chroma fallback.

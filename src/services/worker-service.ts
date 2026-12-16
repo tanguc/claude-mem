@@ -44,6 +44,7 @@ import { logger } from '../utils/logger.js';
 import { isHookStdoutClosed } from '../shared/hook-io.js';
 import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
 import { ChromaSync } from './sync/ChromaSync.js';
+import { ChromaSyncState } from './sync/ChromaSyncState.js';
 import { openConfiguredSqliteDatabase } from './sqlite/connection.js';
 import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
@@ -214,6 +215,8 @@ import { DataRoutes } from './worker/http/routes/DataRoutes.js';
 import { MediaRoutes } from './worker/http/routes/MediaRoutes.js';
 import { AdvisorRoutes } from './worker/http/routes/AdvisorRoutes.js';
 import { LlmUsageRoutes } from './worker/http/routes/LlmUsageRoutes.js';
+import { MetricsRoutes } from './worker/http/routes/MetricsRoutes.js';
+import { workerMetrics, type ChromaSnapshot, type QueueSnapshot } from './worker/worker-metrics.js';
 import { WorkStateRoutes } from './worker/http/routes/WorkStateRoutes.js';
 import { SearchRoutes } from './worker/http/routes/SearchRoutes.js';
 import { SettingsRoutes } from './worker/http/routes/SettingsRoutes.js';
@@ -601,6 +604,26 @@ export class WorkerService implements WorkerRef {
    */
   private viewerEventStreamClientCount(): number {
     return this.sseBroadcaster.getClientCount() + (this.workViewRoutes?.getClientCount() ?? 0);
+  }
+
+  /** The durable observer queue as GET /api/metrics reports it. */
+  private async readObserverQueueSnapshot(): Promise<QueueSnapshot> {
+    const stats = await this.observerQueue.stats();
+    return { queued: stats.files, held: stats.heldFiles, oldestEnqueuedAtEpochMs: stats.oldestEnqueuedAtEpochMs };
+  }
+
+  private readChromaSnapshot(): ChromaSnapshot {
+    if (!this.chromaMcpManager) {
+      return { mode: 'disabled', connected: false, pendingRows: 0, consecutiveFailures: 0, lastConnectionFailureAt: null };
+    }
+    const health = this.chromaMcpManager.getConnectionHealth();
+    return {
+      mode: SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_CHROMA_MODE || 'local',
+      connected: health.connected,
+      pendingRows: ChromaSyncState.countPendingRows(),
+      consecutiveFailures: health.consecutiveFailures,
+      lastConnectionFailureAt: health.lastFailureAt,
+    };
   }
 
   /**
@@ -996,6 +1019,11 @@ export class WorkerService implements WorkerRef {
     ));
     this.server.registerRoutes(new AdvisorRoutes(this.dbManager));
     this.server.registerRoutes(new LlmUsageRoutes(this.dbManager));
+    this.server.registerRoutes(new MetricsRoutes({
+      llmCalls: (sinceMs, untilMs) => this.dbManager.getSessionStore().getLlmCallSamples(sinceMs, untilMs),
+      queue: () => this.readObserverQueueSnapshot(),
+      chroma: () => this.readChromaSnapshot(),
+    }));
     this.server.registerRoutes(new WorkStateRoutes(this.dbManager));
     this.server.registerRoutes(new SettingsRoutes(this.settingsManager));
     this.server.registerRoutes(new LogsRoutes());
@@ -1275,6 +1303,8 @@ export class WorkerService implements WorkerRef {
       // Drain it as soon as SQLite is ready (not awaited — a backlog after an
       // outage must not hold readiness), then on watch/nudge/sweep.
       this.startHookSpoolDrain();
+      // GET /api/metrics: a queue-depth sample each minute for its series
+      workerMetrics.startSampler(() => this.readObserverQueueSnapshot());
 
       runOneTimeV12_4_3Cleanup();
 
@@ -1729,6 +1759,7 @@ export class WorkerService implements WorkerRef {
         this.stopAutoUpdateTimer();
         this.hookSpoolDrainer.stop();
         this.observerQueueDrainer?.stop();
+        workerMetrics.stopSampler();
         // Stop the idle monitor before the drain: its own trigger has
         // already disarmed it, and a route- or signal-initiated drain must
         // not let a late tick fire into the sequence (it would be a guarded
