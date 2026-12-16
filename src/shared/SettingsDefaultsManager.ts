@@ -306,6 +306,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_QUOTA_FALLBACK_MODEL: string;
   CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD: string;
   CLAUDE_MEM_OBSERVER_FALLBACKS: string;         // JSON array (or JSON string) of ordered observer fallbacks; empty = off. See src/shared/observer-fallbacks.ts
+  CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS: string; // JSON array of endpoints tried in order when the model refuses a batch on its safeguards; empty = off
   // Quota guard: per-window utilization (0–1) at which a subscription observer stops (#4230).
   CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: string;
   CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: string;
@@ -661,6 +662,7 @@ export class SettingsDefaultsManager {
     // CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER; malformed, it is ignored as a whole
     // with one warning. File/env only (it can hold keys). '' = off.
     CLAUDE_MEM_OBSERVER_FALLBACKS: '',
+    CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS: '',
     CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: '0.95',          // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
     CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: '0.93',
     CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY_OPUS: '0.93',

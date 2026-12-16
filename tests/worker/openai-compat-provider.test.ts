@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   classifyOpenAICompatError,
+  CONTENT_REFUSED_CODE,
   isLocalEndpointUrl,
   OpenAICompatProvider,
   isOpenAICompatAvailable,
@@ -16,6 +17,7 @@ import {
   resolveOpenAICompatPreset,
 } from '../../src/shared/openai-compat-presets.js';
 import { getSelectedProvider } from '../../src/services/worker/provider-dispatch.js';
+import { parseObserverRefusalFallbacks } from '../../src/shared/observer-fallbacks.js';
 import { SettingsRoutes } from '../../src/services/worker/http/routes/SettingsRoutes.js';
 import { SessionRoutes } from '../../src/services/worker/http/routes/SessionRoutes.js';
 import { SettingsDefaultsManager } from '../../src/shared/SettingsDefaultsManager.js';
@@ -1228,5 +1230,126 @@ describe('Telegram wrap-ups on the openai-compatible provider', () => {
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
+  });
+});
+
+describe('refusal fallbacks', () => {
+  const KEYS = [...ENV_KEYS, 'CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS', 'CLAUDE_MEM_OBSERVER_FALLBACKS'] as const;
+  let savedEnv: Record<string, string | undefined>;
+  const refusal = () => new Response(JSON.stringify({
+    error: { message: 'claude refusal (cyber): Cyber safeguards flagged this message.', type: 'refusal' },
+  }), { status: 200 });
+  const answer = (content: string) => new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+
+  beforeEach(() => {
+    savedEnv = {};
+    for (const key of KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = 'custom';
+    process.env.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL = 'https://primary.example/v1';
+    process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL = 'claude-sonnet-5-5';
+    process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fixture-primary-key';
+    process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEYS = '';
+    process.env.CLAUDE_MEM_OBSERVER_FALLBACKS = '';
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+  });
+
+  const query = (provider: OpenAICompatProvider) => (provider as unknown as {
+    query(h: unknown[], c: unknown): Promise<{ content: string }>;
+  }).query([{ role: 'user', content: 'observe' }], resolveOpenAICompatConfig());
+
+  it('classifies a relayed safeguard refusal as a paid output failure, not a plain API error', () => {
+    const error = classifyOpenAICompatError({
+      status: 200,
+      bodyText: JSON.stringify({ error: { message: 'claude refusal (cyber): Cyber safeguards flagged this message.' } }),
+      cause: new Error('refused'),
+    });
+    expect(error.code).toBe(CONTENT_REFUSED_CODE);
+    expect(error.kind).toBe('unrecoverable');
+    expect(error.paidSendOutcome).toBe('output_failure');
+    expect(error.message).toContain('refused by the model');
+  });
+
+  it('sends a refused batch down the refusal chain and returns the first usable answer', async () => {
+    process.env.CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS = JSON.stringify([
+      { name: 'ou', base_url: 'https://ou.example/v1', model: 'uncensored-a', api_key: 'fixture-ou-key' },
+      { name: 'nano', base_url: 'https://nano.example/v1', model: 'glm-b', api_key: 'fixture-nano-key' },
+      { name: 'local', base_url: 'https://local.example/v1', model: 'local-c', api_key: 'fixture-local-key' },
+    ]);
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (url: string) => {
+      if (url.startsWith('https://primary.example')) return refusal();
+      if (url.startsWith('https://ou.example')) return new Response(JSON.stringify({ error: { message: 'model not found' } }), { status: 400 });
+      if (url.startsWith('https://nano.example')) return answer('<observation>ok</observation>');
+      return answer('never reached');
+    }) as typeof fetch);
+    try {
+      const result = await query(new OpenAICompatProvider({} as never, {} as never));
+      expect(result.content).toBe('<observation>ok</observation>');
+      const calls = fetchSpy.mock.calls.map(call => String(call[0]));
+      expect(calls).toEqual([
+        'https://primary.example/v1/chat/completions',
+        'https://ou.example/v1/chat/completions',
+        'https://nano.example/v1/chat/completions',
+      ]);
+      const nanoInit = fetchSpy.mock.calls[2][1] as RequestInit;
+      expect((nanoInit.headers as Record<string, string>).Authorization).toBe('Bearer fixture-nano-key');
+      expect(JSON.parse(String(nanoInit.body)).model).toBe('glm-b');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('skips a hop that answers empty', async () => {
+    process.env.CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS = JSON.stringify([
+      { name: 'ou', base_url: 'https://ou.example/v1', model: 'uncensored-a', api_key: 'fixture-ou-key' },
+      { name: 'nano', base_url: 'https://nano.example/v1', model: 'glm-b', api_key: 'fixture-nano-key' },
+    ]);
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (url: string) => {
+      if (url.startsWith('https://primary.example')) return refusal();
+      if (url.startsWith('https://ou.example')) return answer('   ');
+      return answer('from nano');
+    }) as typeof fetch);
+    try {
+      expect((await query(new OpenAICompatProvider({} as never, {} as never))).content).toBe('from nano');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('settles the refusal as before when no refusal chain is set', async () => {
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async () => refusal()) as typeof fetch);
+    try {
+      await expect(query(new OpenAICompatProvider({} as never, {} as never))).rejects.toMatchObject({ code: CONTENT_REFUSED_CODE });
+      expect(fetchSpy.mock.calls.length).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('settles the refusal when every hop fails', async () => {
+    process.env.CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS = JSON.stringify([
+      { name: 'ou', base_url: 'https://ou.example/v1', model: 'uncensored-a', api_key: 'fixture-ou-key' },
+    ]);
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (url: string) =>
+      url.startsWith('https://primary.example') ? refusal() : refusal()) as typeof fetch);
+    try {
+      await expect(query(new OpenAICompatProvider({} as never, {} as never))).rejects.toMatchObject({ code: CONTENT_REFUSED_CODE });
+      expect(fetchSpy.mock.calls.length).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('refuses a built-in provider in the refusal chain', () => {
+    const parsed = parseObserverRefusalFallbacks([{ name: 'gem', provider: 'gemini' }]);
+    expect(parsed.ok).toBe(false);
   });
 });

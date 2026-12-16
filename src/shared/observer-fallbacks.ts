@@ -216,6 +216,33 @@ export function resolveObserverFallbackKey(
 /** Prefix of an endpoint entry's quota-cooldown key. */
 export const CHAIN_BREAKER_PREFIX = 'chain:';
 
+/**
+ * CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS: endpoints a batch goes to, top to
+ * bottom, when the observer model refuses it on its safeguards (a Claude
+ * "claude refusal (cyber)" relayed by a gateway). The same input gets the same
+ * verdict from the same model, so the batch is sent to a different model
+ * instead of being dropped. Endpoint entries only, in the
+ * CLAUDE_MEM_OBSERVER_FALLBACKS format; each is tried once per refusal.
+ */
+export const OBSERVER_REFUSAL_FALLBACKS_SETTING = 'CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS';
+
+/** Key-pool id prefix of a refusal hop, so the call ledger names it `refusal-<name>`. */
+export const REFUSAL_POOL_PREFIX = `${CHAIN_BREAKER_PREFIX}refusal-`;
+
+export function parseObserverRefusalFallbacks(
+  raw: unknown,
+): { ok: true; entries: ObserverFallbackEndpoint[] } | { ok: false; error: string } {
+  const parsed = parseObserverFallbacks(raw);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error.replace(OBSERVER_FALLBACKS_SETTING, OBSERVER_REFUSAL_FALLBACKS_SETTING) };
+  }
+  const builtin = parsed.entries.find(entry => entry.kind === 'builtin');
+  if (builtin) {
+    return { ok: false, error: `${OBSERVER_REFUSAL_FALLBACKS_SETTING} entry "${builtin.name}" names a built-in provider; only endpoint entries are allowed; the whole chain is ignored` };
+  }
+  return { ok: true, entries: parsed.entries as ObserverFallbackEndpoint[] };
+}
+
 /** The built-in providers the chain names. A malformed chain names none, because dispatch ignores it. */
 export function observerFallbackBuiltins(raw: unknown): ObserverFallbackBuiltin[] {
   const parsed = parseObserverFallbacks(raw);

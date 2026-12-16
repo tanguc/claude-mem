@@ -37,8 +37,12 @@ import {
   CHAIN_BREAKER_PREFIX,
   hasNextChainHop,
   OBSERVER_FALLBACKS_SETTING,
+  OBSERVER_REFUSAL_FALLBACKS_SETTING,
   parseObserverFallbacks,
+  parseObserverRefusalFallbacks,
+  REFUSAL_POOL_PREFIX,
   resolveObserverFallbackKey,
+  type ObserverFallbackEndpoint,
 } from '../../shared/observer-fallbacks.js';
 import { logger } from '../../utils/logger.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
@@ -399,6 +403,9 @@ function textualEnvelopeStatus(envelope: ErrorEnvelope | null): number {
  * it for a minute. Calling a per-minute throttle "exhausted" would idle a
  * perfectly good key for half an hour.
  */
+/** Code of a batch the model refused on its safeguards. */
+export const CONTENT_REFUSED_CODE = 'content_refused';
+
 export function classifyOpenAICompatError(input: {
   status?: number;
   bodyText?: string;
@@ -535,6 +542,20 @@ export function classifyOpenAICompatError(input: {
       // timeouts stay ambiguous — they can land after the server took it.
       ...(isConnectionRefused(network) ? { paidSendOutcome: 'refused_before_work' as const } : {}),
       ...(network.localNetworkHint ? { action: network.localNetworkHint } : {}),
+    });
+  }
+
+  // A Claude safeguard refusal relayed by a gateway as a 200 envelope
+  // ("claude refusal (cyber): ..."). The model read the input and the same
+  // input gets the same verdict, so it is a paid send that is never resent to
+  // that model: query() hands it to CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS, and
+  // without one the batch is settled as an empty reply instead of re-fed.
+  if (lower.includes('claude refusal')) {
+    return new ClassifiedProviderError(describe('content refused by the model\'s safeguards'), {
+      kind: 'unrecoverable',
+      paidSendOutcome: 'output_failure',
+      code: CONTENT_REFUSED_CODE,
+      cause: input.cause,
     });
   }
 
@@ -729,12 +750,28 @@ export function resolveObserverChainEndpointConfig(
       cause: new Error('chain entry missing'),
     });
   }
+  return endpointEntryConfig(entry, label, `${CHAIN_BREAKER_PREFIX}${name}`, OBSERVER_FALLBACKS_SETTING);
+}
+
+/**
+ * The request config of one endpoint entry: its base URL, model and key, on
+ * the custom preset under `label`, in its own key pool. Throws auth_invalid
+ * when the key cannot be read now or the cmem key lock withholds it; neither
+ * message carries the key.
+ */
+function endpointEntryConfig(
+  entry: ObserverFallbackEndpoint,
+  label: string,
+  poolId: KeyPoolId,
+  setting: string,
+): OpenAICompatConfig {
+  const name = entry.name;
   const key = resolveObserverFallbackKey(entry);
   if (!key.ok) {
     throw new ClassifiedProviderError(`${label}: ${key.error}`, {
       kind: 'auth_invalid',
       cause: new Error('chain entry key unavailable'),
-      action: `Fix the key source of "${name}" in ${OBSERVER_FALLBACKS_SETTING}`,
+      action: `Fix the key source of "${name}" in ${setting}`,
     });
   }
   const apiUrl = resolveOpenRouterChatCompletionsUrl(entry.baseUrl);
@@ -759,7 +796,7 @@ export function resolveObserverChainEndpointConfig(
     model: entry.model,
     apiUrl,
     preset: { ...resolveOpenAICompatPreset('custom'), label },
-    poolId: `${CHAIN_BREAKER_PREFIX}${name}`,
+    poolId,
     pinModel: true,
   };
 }
@@ -926,8 +963,66 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       // unrecoverable one does. Only later requests change model.
       const hostChosen = hostChosenModelOfRequest(config);
       if (hostChosen && isClassified(error) && error.code === HOST_MODEL_NOT_SERVED_CODE) rememberHostModelRefused(config, hostChosen.setting);
+      if (isClassified(error) && error.code === CONTENT_REFUSED_CODE) {
+        const answered = await this.queryRefusalFallbacks(history, config, signal, perAttemptTimeoutMs, label);
+        if (answered) return answered;
+      }
       throw error;
     }
+  }
+
+  /**
+   * Send a batch the model refused on its safeguards to each
+   * CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS endpoint in turn, once each, and
+   * return the first usable answer. Null when none is configured or none
+   * answered: the caller then settles the refusal as before. These sends sit
+   * outside the batch's paid-send budget, which the refusal itself already
+   * used; the chain is finite and each hop is tried once.
+   */
+  private async queryRefusalFallbacks(
+    history: ConversationMessage[],
+    refusedBy: OpenAICompatConfig,
+    signal: AbortSignal | undefined,
+    perAttemptTimeoutMs: number | undefined,
+    label: ObserverRequestLabel | undefined,
+  ): Promise<ProviderQueryResult | null> {
+    const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
+    const parsed = parseObserverRefusalFallbacks(settings[OBSERVER_REFUSAL_FALLBACKS_SETTING] as unknown);
+    if (!parsed.ok) {
+      logger.warn('SDK', parsed.error);
+      return null;
+    }
+    for (const entry of parsed.entries) {
+      if (signal?.aborted) return null;
+      try {
+        const config = endpointEntryConfig(entry, `Refusal fallback "${entry.name}"`, `${REFUSAL_POOL_PREFIX}${entry.name}`, OBSERVER_REFUSAL_FALLBACKS_SETTING);
+        const result = await withKeyPool(
+          { poolId: config.poolId!, keys: resolvePoolKeys(config), label: config.preset.label, rateLimitUntilNextKey },
+          ({ key, poolSize }) => this.queryChatCompletions(history, key, poolSize, config, signal, perAttemptTimeoutMs, undefined, label),
+        );
+        if (!result.content.trim()) {
+          logger.warn('SDK', `Refusal fallback "${entry.name}" answered empty; trying the next`, { model: entry.model });
+          continue;
+        }
+        logger.warn('SDK', `${refusedBy.model} refused the batch on its safeguards; refusal fallback "${entry.name}" answered it`, {
+          refusedModel: refusedBy.model,
+          fallbackModel: entry.model,
+          sessionId: label?.sessionId,
+        });
+        return result;
+      } catch (error) {
+        logger.warn('SDK', `Refusal fallback "${entry.name}" failed; trying the next`, {
+          model: entry.model,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (parsed.entries.length > 0) {
+      logger.error('SDK', `${refusedBy.model} refused the batch and every refusal fallback failed; the batch is dropped`, {
+        fallbacks: parsed.entries.map(entry => entry.name),
+      });
+    }
+    return null;
   }
 
   /**
