@@ -52,6 +52,38 @@ describe('durable observer queue', () => {
     expect(queue.write('summarize', { contentSessionId: 'session-a', platformSource: 'claude', lastAssistantMessage: 'm' }).status).toBe('held');
   });
 
+  it('releases held inputs back to the queue with a fresh paid-send count, by reason', async () => {
+    const spent = queue.write('observation', observation('spent'), { enqueuedAtEpochMs: 1_000 });
+    queue.recordPaidSends(spent.key, 2);
+    queue.markInFlight(spent.key);
+    const unknown = queue.write('observation', observation('unknown'), { enqueuedAtEpochMs: 2_000 });
+    expect(queue.hold(spent.key, 'paid_send_budget_spent')).toBe(true);
+    expect(queue.hold(unknown.key, 'unknown_session')).toBe(true);
+
+    expect(queue.releaseHeld('paid_send_budget_spent')).toEqual({ released: 1, skipped: 1 });
+    expect(queue.isHeld(spent.key)).toBe(false);
+    const back = queue.read(spent.key)!;
+    expect(back.paidSends).toBe(0);
+    expect(back.inFlightSinceEpochMs).toBeNull();
+    expect(back.enqueuedAtEpochMs).toBe(1_000);
+    expect(back.heldReason).toBeUndefined();
+    expect(queue.isHeld(unknown.key)).toBe(true);
+
+    expect(queue.releaseHeld()).toEqual({ released: 1, skipped: 0 });
+    expect((await queue.index()).map(entry => entry.enqueuedAtEpochMs)).toEqual([1_000, 2_000]);
+  });
+
+  it('keeps a re-queued copy and drops the held one; nothing held is a no-op', () => {
+    expect(queue.releaseHeld()).toEqual({ released: 0, skipped: 0 });
+    const { key } = queue.write('observation', observation('dup'), { enqueuedAtEpochMs: 1_000 });
+    expect(queue.hold(key, 'paid_send_budget_spent')).toBe(true);
+    // the same event queued again by hand while the held copy exists
+    writeFileSync(queue.pathFor(key), JSON.stringify({ kind: 'observation', payload: observation('dup'), enqueuedAtEpochMs: 7_000, paidSends: 1, inFlightSinceEpochMs: null }));
+    expect(queue.releaseHeld()).toEqual({ released: 1, skipped: 0 });
+    expect(queue.read(key)!.enqueuedAtEpochMs).toBe(7_000);
+    expect(queue.isHeld(key)).toBe(false);
+  });
+
   it('tracks a claim in flight and clears it when the paid send is recorded', () => {
     const { key } = queue.write('observation', observation('t'));
     queue.markInFlight(key);

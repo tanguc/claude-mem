@@ -216,6 +216,7 @@ import { MediaRoutes } from './worker/http/routes/MediaRoutes.js';
 import { AdvisorRoutes } from './worker/http/routes/AdvisorRoutes.js';
 import { LlmUsageRoutes } from './worker/http/routes/LlmUsageRoutes.js';
 import { MetricsRoutes } from './worker/http/routes/MetricsRoutes.js';
+import { ObserverQueueRoutes } from './worker/http/routes/ObserverQueueRoutes.js';
 import { workerMetrics, type ChromaSnapshot, type QueueSnapshot } from './worker/worker-metrics.js';
 import { WorkStateRoutes } from './worker/http/routes/WorkStateRoutes.js';
 import { SearchRoutes } from './worker/http/routes/SearchRoutes.js';
@@ -1019,6 +1020,10 @@ export class WorkerService implements WorkerRef {
     ));
     this.server.registerRoutes(new AdvisorRoutes(this.dbManager));
     this.server.registerRoutes(new LlmUsageRoutes(this.dbManager));
+    this.server.registerRoutes(new ObserverQueueRoutes({
+      queue: this.observerQueue,
+      onReleased: () => this.observerQueueDrainer?.notifyStored(),
+    }));
     this.server.registerRoutes(new MetricsRoutes({
       llmCalls: (sinceMs, untilMs) => this.dbManager.getSessionStore().getLlmCallSamples(sinceMs, untilMs),
       queue: () => this.readObserverQueueSnapshot(),

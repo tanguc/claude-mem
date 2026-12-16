@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, rename, stat } from 'fs/promises';
-import { existsSync, readFileSync, statSync, unlinkSync } from 'fs';
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { writeJsonFileAtomic } from './atomic-json.js';
 import { ensurePrivateDir, resolveDataDir } from './paths.js';
@@ -265,6 +265,53 @@ export class ObserverInputQueue {
       key, reason, kind: entry.kind, heldDirectory: this.heldDirectory,
     });
     return true;
+  }
+
+  /**
+   * Put held inputs back in the queue with a fresh paid-send count, for an owner
+   * who decided a resend is worth it (nothing does this automatically). Only
+   * `reason` when given. An input queued again meanwhile keeps its queued file
+   * and loses the held copy. Unreadable held files are left alone.
+   */
+  releaseHeld(reason?: ObserverQueueHoldReason): { released: number; skipped: number } {
+    let filenames: string[];
+    try {
+      filenames = readdirSync(this.heldDirectory).filter(isEntryFilename);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { released: 0, skipped: 0 };
+      throw error;
+    }
+    let released = 0;
+    let skipped = 0;
+    for (const filename of filenames) {
+      const key = filename.slice(0, -'.json'.length);
+      const heldPath = this.heldPathFor(key);
+      let entry: ObserverQueueEntry;
+      try {
+        const parsed = parseEntry(readFileSync(heldPath, 'utf-8'), key);
+        if ('corruptReason' in parsed) { skipped++; continue; }
+        entry = parsed;
+      } catch {
+        skipped++;
+        continue;
+      }
+      if (reason && entry.heldReason !== reason) { skipped++; continue; }
+      try {
+        if (!existsSync(this.pathFor(key))) {
+          ensurePrivateDir(this.directory);
+          const { heldReason: _reason, heldAtEpochMs: _heldAt, ...queued } = entry;
+          writeJsonFileAtomic(this.pathFor(key), serialize({ ...queued, paidSends: 0, inFlightSinceEpochMs: null }), { mode: ENTRY_MODE });
+        }
+        unlinkSync(heldPath);
+        released++;
+      } catch (error) {
+        logger.error('QUEUE', 'Could not release a held observer input', { key },
+          error instanceof Error ? error : new Error(String(error)));
+        skipped++;
+      }
+    }
+    if (released > 0) logger.info('QUEUE', 'Released held observer inputs back to the queue', { released, skipped, reason: reason ?? 'any' });
+    return { released, skipped };
   }
 
   /** Mark the input as part of a claimed batch (a send may follow). */
