@@ -201,6 +201,18 @@ export function classifyHttpProviderError(input: ClassifyHttpInput): ServerClass
     );
   }
 
+  // A Claude safeguard refusal relayed by ay-gateway as a 200 envelope
+  // ("claude refusal (cyber): ..."). The model ran on the input and the same
+  // input gets the same verdict, so it counts as a paid send: the batch is
+  // held after its budget instead of being re-fed forever (2026-12-16, one
+  // refused batch looped 268 times in 30 minutes).
+  if (lower.includes('claude refusal')) {
+    return new ServerClassifiedProviderError(
+      `${providerLabel} content refused by the model's safeguards (status ${status})`,
+      { kind: 'unrecoverable', paidSendOutcome: 'output_failure', cause },
+    );
+  }
+
   return new ServerClassifiedProviderError(
     `${providerLabel} API error (status ${status})`,
     { kind: 'unrecoverable', cause },

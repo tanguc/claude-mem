@@ -180,6 +180,18 @@ describe('shared error classification', () => {
     expect(err.paidSendOutcome).toBe('output_failure');
   });
 
+  it('classifies a gateway-relayed Claude safeguard refusal as a paid output failure', () => {
+    const err = classifyHttpProviderError({
+      status: 200,
+      bodyText: 'claude refusal (cyber): Cyber safeguards flagged this message.',
+      cause: new Error('refusal'),
+      providerLabel: 'Custom OpenAI-compatible endpoint',
+    });
+    expect(err.kind).toBe('unrecoverable');
+    expect(err.paidSendOutcome).toBe('output_failure');
+    expect(err.message).toContain('content refused');
+  });
+
   it('classifyClaudeServerError treats 529 as transient', () => {
     expect(classifyClaudeServerError({ status: 529, cause: 'x' }).kind).toBe('transient');
   });
