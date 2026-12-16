@@ -32,6 +32,7 @@ import { MAX_LLM_TIMEOUT_MS, parseTimeoutMs } from './retry.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
+import { startLlmCall, type LlmCallTag, type LlmCallTimer } from './llm-call-ledger.js';
 
 /** Silence after which a streamed LLM request is given up (no token, no ping). */
 export const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS = 90_000;
@@ -154,6 +155,12 @@ export interface ChatCompletionRequest {
   allowMaxCompletionTokensRetry?: boolean;
   /** The provider's classifier, for HTTP errors, network errors and in-stream error objects. */
   classify: (input: ChatCompletionClassifyInput) => ClassifiedProviderError;
+  /**
+   * Who this request is for the LLM call ledger (llm-call-ledger.ts): every
+   * HTTP send below, resends included, is one ledger row. The model is read
+   * from the body. Absent: recorded as provider `unknown`, purpose `other`.
+   */
+  ledger?: LlmCallTag;
 }
 
 /** The non-streamed `chat.completion` shape a streamed reply is assembled into. */
@@ -304,54 +311,98 @@ export async function sendChatCompletion(request: ChatCompletionRequest): Promis
 
   for (let bodyIndex = 0; bodyIndex < bodies.length; bodyIndex++) {
     const body = streamThisSend ? bodies[bodyIndex] : withoutStreamingFields(bodies[bodyIndex]);
-    const opened = await openExchange(request, body, streamThisSend);
-    if (opened.ok && isEventStream(opened.headers)) {
-      return { status: opened.status, headers: opened.headers, body: { ...await assembleStream(opened, request) }, streamed: true };
-    }
-
-    let bodyText: string;
+    const call = startLlmCall({
+      provider: 'unknown',
+      ...request.ledger,
+      model: request.ledger?.model ?? (typeof request.body.model === 'string' ? request.body.model : null),
+    });
+    let status: number | null = null;
     try {
-      bodyText = await readBodyText(opened.chunks, opened.ok ? Number.POSITIVE_INFINITY : MAX_ERROR_BODY_BYTES);
-    } catch (readError: unknown) {
-      if (request.signal.aborted) throw readError;
-      if (!opened.ok) throw request.classify({ status: opened.status, bodyText: '', headers: opened.headers, cause: asError(readError) });
-      // The response arrived, so the work ran and was billed; only reading its
-      // body failed. Never resent.
-      throw outputFailure(`${request.label} response body could not be read: ${asError(readError).message}`, readError);
+      const exchange = await sendOneBody(request, body, streamThisSend, bodyIndex === bodies.length - 1, call, sentStatus => { status = sentStatus; });
+      if (exchange === 'refused-streaming') {
+        streamThisSend = false;
+        bodyIndex--;
+        continue;
+      }
+      if (exchange === 'refused-max-tokens') continue;
+      // A gateway that reports failure in a 200 body: the caller classifies
+      // it; the ledger counts it as an error, never as a served request.
+      const embedded = exchange.body.error as { code?: unknown } | null | undefined;
+      if (embedded) {
+        call.fail(new Error('error in reply body'), typeof embedded.code === 'number' ? embedded.code : exchange.status);
+      } else {
+        call.ok(exchange.status, exchange.body.usage);
+      }
+      return exchange;
+    } catch (error) {
+      call.fail(error, status, request.signal);
+      throw error;
     }
-
-    if (streamThisSend && isStreamingFieldRefusal(opened.status, bodyText)) {
-      rememberEndpointRefusesStreaming(request, opened.status, bodyText);
-      streamThisSend = false;
-      bodyIndex--;
-      continue;
-    }
-
-    const isLastBody = bodyIndex === bodies.length - 1;
-    if (!isLastBody && isMaxCompletionTokensCompatibilityError(opened.status, bodyText)) continue;
-
-    if (!opened.ok) {
-      throw request.classify({
-        status: opened.status,
-        bodyText,
-        headers: opened.headers,
-        cause: new Error(`${request.label} API error: ${opened.status} - ${bodyText}`),
-      });
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(bodyText);
-    } catch (parseError: unknown) {
-      throw outputFailure(`${request.label} response body could not be read: ${asError(parseError).message}`, parseError);
-    }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw outputFailure(`${request.label} response body is not a JSON object`, new Error(bodyText.substring(0, 300)));
-    }
-    return { status: opened.status, headers: opened.headers, body: parsed as Record<string, unknown>, streamed: false };
   }
   // Unreachable: the last body always returns or throws above.
   throw new Error(`${request.label} request produced no reply`);
+}
+
+/**
+ * One HTTP send of sendChatCompletion: the reply, or which free 400 refusal
+ * the caller resends past (each refusal is recorded on `call` here, so the
+ * resend is its own ledger row).
+ */
+async function sendOneBody(
+  request: ChatCompletionRequest,
+  body: Record<string, unknown>,
+  streamThisSend: boolean,
+  isLastBody: boolean,
+  call: LlmCallTimer,
+  onStatus: (status: number) => void,
+): Promise<ChatCompletionExchange | 'refused-streaming' | 'refused-max-tokens'> {
+  const opened = await openExchange(request, body, streamThisSend);
+  onStatus(opened.status);
+  if (opened.ok && isEventStream(opened.headers)) {
+    return { status: opened.status, headers: opened.headers, body: { ...await assembleStream(opened, request) }, streamed: true };
+  }
+
+  let bodyText: string;
+  try {
+    bodyText = await readBodyText(opened.chunks, opened.ok ? Number.POSITIVE_INFINITY : MAX_ERROR_BODY_BYTES);
+  } catch (readError: unknown) {
+    if (request.signal.aborted) throw readError;
+    if (!opened.ok) throw request.classify({ status: opened.status, bodyText: '', headers: opened.headers, cause: asError(readError) });
+    // The response arrived, so the work ran and was billed; only reading its
+    // body failed. Never resent.
+    throw outputFailure(`${request.label} response body could not be read: ${asError(readError).message}`, readError);
+  }
+
+  if (streamThisSend && isStreamingFieldRefusal(opened.status, bodyText)) {
+    rememberEndpointRefusesStreaming(request, opened.status, bodyText);
+    call.refused(opened.status, 'streaming_fields_refused');
+    return 'refused-streaming';
+  }
+
+  if (!isLastBody && isMaxCompletionTokensCompatibilityError(opened.status, bodyText)) {
+    call.refused(opened.status, 'max_tokens_refused');
+    return 'refused-max-tokens';
+  }
+
+  if (!opened.ok) {
+    throw request.classify({
+      status: opened.status,
+      bodyText,
+      headers: opened.headers,
+      cause: new Error(`${request.label} API error: ${opened.status} - ${bodyText}`),
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch (parseError: unknown) {
+    throw outputFailure(`${request.label} response body could not be read: ${asError(parseError).message}`, parseError);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw outputFailure(`${request.label} response body is not a JSON object`, new Error(bodyText.substring(0, 300)));
+  }
+  return { status: opened.status, headers: opened.headers, body: parsed as Record<string, unknown>, streamed: false };
 }
 
 function rememberEndpointRefusesStreaming(request: ChatCompletionRequest, status: number, bodyText: string): void {

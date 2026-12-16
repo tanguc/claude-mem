@@ -31,6 +31,7 @@ import { resolveOpenRouterConfig } from '../worker/OpenRouterProvider.js';
 import { isMaxCompletionTokensCompatibilityError } from '../../shared/openrouter-token-compatibility.js';
 import { endpointRejectsReasoningField, isReasoningDisabledRejection, isUnknownReasoningParameter, openAICompatReasoningBody, rememberEndpointRejectsReasoningField, resolveOpenAICompatReasoningEffort } from '../worker/reasoning-budget.js';
 import type { OpenAICompatReasoningOff } from '../../shared/openai-compat-presets.js';
+import { ledgerFetch, type LlmCallPurpose } from '../worker/llm-call-ledger.js';
 
 /** The provider an API step runs on. */
 export type ApiProviderId = 'openrouter' | 'openai-compatible';
@@ -158,6 +159,8 @@ export interface ApiAskOptions {
    * that asks several steps about one piece of work passes the same id.
    */
   sessionId?: string;
+  /** What the question is for, in the LLM call ledger. Default `other`. */
+  purpose?: LlmCallPurpose;
 }
 
 /**
@@ -213,7 +216,9 @@ export async function askApiTarget(target: ApiTarget, prompt: string, options: A
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = options.abortSignal ? AbortSignal.any([timeoutSignal, options.abortSignal]) : timeoutSignal;
 
-  const send = async () => fetch(target.url, {
+  // One LLM call ledger row per send, compatibility resends included.
+  const fetchWithLedger = ledgerFetch({ provider: target.provider, endpoint: 'primary', model, purpose: options.purpose ?? 'other' });
+  const send = async () => fetchWithLedger(target.url, {
     method: 'POST',
     signal,
     // Bun's fetch fails a request after 5 minutes without a byte (BUN_CONFIG_HTTP_IDLE_TIMEOUT), and a

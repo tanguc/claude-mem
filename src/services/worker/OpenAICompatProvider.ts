@@ -81,6 +81,7 @@ import {
   type ChatCompletionExchange,
   type StreamLiveness,
 } from './streamed-chat-completion.js';
+import { endpointOfPoolId, purposeOfLabelKind } from './llm-call-ledger.js';
 import {
   OpenAICompatibleProvider,
   assistantText,
@@ -918,7 +919,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     try {
       return await withKeyPool(
         { poolId: config.poolId ?? 'openai-compatible', keys: resolvePoolKeys(config), label: config.preset.label, rateLimitUntilNextKey },
-        ({ key, poolSize }) => this.queryChatCompletions(history, key, poolSize, config, signal, perAttemptTimeoutMs, paidSendBudget, label?.sessionId),
+        ({ key, poolSize }) => this.queryChatCompletions(history, key, poolSize, config, signal, perAttemptTimeoutMs, paidSendBudget, label),
       );
     } catch (error) {
       // The failed batch is not resent: the error ends this generation as any
@@ -949,10 +950,11 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     clientAttemptId: string,
     attemptSignal: AbortSignal,
     liveness: StreamLiveness | null,
-    sessionId: string | undefined,
+    requestLabel: ObserverRequestLabel | undefined,
     reasoning: CompatReasoningBody | undefined,
   ): Promise<ChatCompletionExchange> {
     const label = config.preset.label;
+    const sessionId = requestLabel?.sessionId;
     const sessionHeader = config.preset.sessionHeader;
     const includeReasoning = reasoning !== undefined && !endpointRejectsReasoningField(config.apiUrl, reasoning);
     const send = (withReasoning: boolean) => sendChatCompletion({
@@ -980,6 +982,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       liveness,
       label,
       classify: (input) => classifyOpenAICompatError({ ...input, endpointLabel: label, requestUrl: config.apiUrl, hostChosenModel: hostChosenModelOfRequest(config) }),
+      ledger: { provider: 'openai-compatible', endpoint: endpointOfPoolId(config.poolId), purpose: purposeOfLabelKind(requestLabel?.kind) },
     });
     try {
       return await send(includeReasoning);
@@ -1007,8 +1010,8 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     signal?: AbortSignal,
     perAttemptTimeoutMs?: number,
     paidSendBudget?: PaidSendBudget,
-    /** anonymousSessionId() of the observed session, for preset.sessionHeader. */
-    sessionId?: string,
+    /** What the request is; its sessionId (anonymousSessionId()) goes out as preset.sessionHeader. */
+    requestLabel?: ObserverRequestLabel,
   ): Promise<ProviderQueryResult> {
     const messages = this.conversationToOpenAIMessages(history);
     const label = config.preset.label;
@@ -1033,7 +1036,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       ? resolveStreamLiveness(perAttemptTimeoutMs, this.streamIdleTimeoutMs ?? resolveStreamIdleTimeoutMs())
       : null;
     let data = await withRetry<ChatCompletionResponse>(async (attemptSignal) => {
-      const exchange = await this.requestChatCompletion(config, apiKey, messages, maxOutputTokens, clientAttemptId, attemptSignal, liveness, sessionId, reasoning);
+      const exchange = await this.requestChatCompletion(config, apiKey, messages, maxOutputTokens, clientAttemptId, attemptSignal, liveness, requestLabel, reasoning);
       const responseData = exchange.body as ChatCompletionResponse;
 
       // Some gateways report failure in a 200 body (the case #3263 hit through
@@ -1096,7 +1099,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
         try {
           const retrySignal = deadline?.signal ?? signal ?? new AbortController().signal;
           const exchange = await this.requestChatCompletion(
-            config, apiKey, messages, maxOutputTokens, clientAttemptId, retrySignal, liveness, sessionId, reasoningOff,
+            config, apiKey, messages, maxOutputTokens, clientAttemptId, retrySignal, liveness, requestLabel, reasoningOff,
           );
           const retryData = exchange.body as ChatCompletionResponse;
           if (retryData.error) {

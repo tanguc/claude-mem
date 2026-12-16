@@ -572,7 +572,8 @@ function apiAsk(agent: TaskAgent, task: AgentTask, dependencies: AgentRunnerDepe
       throw new Error(`The selected API provider cannot answer this step: ${resolution.reason}`);
     }
     try {
-      return await askApiTarget(resolution.target, prompt, { model: models.api?.model, answerSchema, sessionId, limits: task.apiLimits });
+      // Every agent task today is a My Work refresh step (WorkViewRoutes is runAgentTask's only caller).
+      return await askApiTarget(resolution.target, prompt, { model: models.api?.model, answerSchema, sessionId, limits: task.apiLimits, purpose: 'work_view_refresh' });
     } catch (error) {
       if (error instanceof ApiProviderError && [401, 402, 403, 429].includes(error.status)) refused = error;
       throw error;

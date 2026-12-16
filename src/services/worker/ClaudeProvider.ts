@@ -38,6 +38,7 @@ import { describeObserverOutputShape, formatEmptyOutputReason } from '../../sdk/
 import { ClassifiedProviderError, isClassified } from './provider-errors.js';
 import { resolveSummaryTierModel, resolveTierAlias } from './model-aliases.js';
 import { accumulateClaudeUsage, observerUsageLogFields } from './observer-usage.js';
+import { recordClaudeSdkResult, type LlmCallPurpose } from './llm-call-ledger.js';
 import {
   shouldRecycleConversation,
   describeGenerationUsage,
@@ -58,6 +59,14 @@ import { clearDependencyStatus, recordClaudeCliSetupRequired, OBSERVER_DIR_UNUSA
 import { clearClaudeCliSelfHealAttempts } from './stale-spawn-recovery.js';
 import { paidSendBudgetForClaimedBatch } from './paid-send-budget.js';
 import { isObserverCaptureEnabled } from '../../shared/observer-capture.js';
+
+/** The ledger purpose of an observer SDK turn, by the prompt it answers (session.lastGeneratorSource). */
+function claudeTurnPurpose(source: string | undefined): LlmCallPurpose {
+  if (source === 'init') return 'init';
+  if (source === 'ingest') return 'observation';
+  if (source === 'summarize') return 'summary';
+  return 'observer';
+}
 
 /**
  * Module-scoped guard so the "effort parameter" hint only fires once per
@@ -802,6 +811,10 @@ export class ClaudeProvider {
 
         if (message.type === 'result') {
           turnServed = false;
+          recordClaudeSdkResult(
+            { provider: 'claude', model: typeof modelId === 'string' ? modelId : null, purpose: claudeTurnPurpose(session.lastGeneratorSource) },
+            message as any,
+          );
           // The result message carries the turn's finalized usage (per-turn,
           // not cumulative — verified empirically against the SDK) plus a
           // CUMULATIVE total_cost_usd; per-compression cost is the delta
@@ -1135,6 +1148,8 @@ export class ClaudeProvider {
       thinkingStripped?: boolean;
       /** The session's quota-fallback credential (ActiveSession.claudeAuthOverride). */
       standIn?: ClaudeCredential;
+      /** What the prompt is for, in the LLM call ledger. */
+      purpose?: LlmCallPurpose;
     },
     modelId: string,
     claudePath: string,
@@ -1188,6 +1203,7 @@ export class ClaudeProvider {
             : typeof content === 'string' ? content : '';
         }
         if (message.type === 'result') {
+          recordClaudeSdkResult({ provider: 'claude', model: modelId, purpose: context.purpose ?? 'other' }, message as any);
           // Assistant text can be an API error or a partial answer. Only the
           // terminal result makes it a usable compression/wrap-up response.
           if (message.is_error || message.subtype !== 'success') {
@@ -1238,6 +1254,7 @@ export class ClaudeProvider {
         signals: [signal, session.abortController.signal],
         thinkingStripped: session.observerThinkingStripped,
         standIn: session.claudeAuthOverride ?? undefined,
+        purpose: 'field_compression',
       },
       modelId,
       claudePath,
@@ -1254,7 +1271,7 @@ export class ClaudeProvider {
     const modelId = activeModelId ?? this.getSummaryModelId();
     const text = await this.runStandaloneObserverPrompt(
       buildTelegramWrapupPrompt(input.summaryText),
-      input,
+      { ...input, purpose: 'telegram_wrapup' },
       modelId,
       claudePath,
     );

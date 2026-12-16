@@ -22,7 +22,8 @@ import {
   parseGeminiErrorDetails,
 } from '../../shared/gemini-error-details.js';
 import { readGeminiAnswerText, type GeminiPart } from '../../shared/gemini-answer-text.js';
-import { OpenAICompatibleProvider, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
+import { OpenAICompatibleProvider, type ObserverRequestLabel, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
+import { purposeOfLabelKind, recordFetchResponse, startLlmCall, type LlmCallPurpose } from './llm-call-ledger.js';
 import { resolveContextWindowTokens, resolveObserverMaxOutputTokens } from './context-window.js';
 import {
   claimReasoningBudgetRetry,
@@ -405,6 +406,7 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     signal?: AbortSignal,
     perAttemptTimeoutMs?: number,
     paidSendBudget?: PaidSendBudget,
+    label?: ObserverRequestLabel,
   ): Promise<ProviderQueryResult> {
     // Rotation wraps withRetry rather than living inside it: the inner retry
     // still owns transient failures against one key, and this outer sweep moves
@@ -413,6 +415,7 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
       { poolId: 'gemini', keys: resolvePoolKeys(config), label: 'Gemini', rateLimitUntilNextKey },
       ({ key, poolSize }) => this.queryGeminiMultiTurn(
         history, key, poolSize, config.model, config.rateLimitingEnabled, signal, perAttemptTimeoutMs, paidSendBudget,
+        purposeOfLabelKind(label?.kind),
       ),
     );
   }
@@ -425,8 +428,12 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     maxOutputTokens: number,
     clientAttemptId: string,
     attemptSignal: AbortSignal,
+    purpose: LlmCallPurpose,
+    model: string,
     disableThinking: boolean = false,
   ): Promise<Response> {
+    // One ledger row per send (llm-call-ledger.ts); usage is read from a clone.
+    const call = startLlmCall({ provider: 'gemini', endpoint: 'primary', model, purpose });
     return fetch(url, {
       method: 'POST',
       headers: {
@@ -449,7 +456,16 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
         },
       }),
       signal: attemptSignal,
-    });
+    }).then(
+      response => {
+        recordFetchResponse(call, response, body => body?.usageMetadata);
+        return response;
+      },
+      (error: unknown) => {
+        call.fail(error, null, attemptSignal);
+        throw error;
+      },
+    );
   }
 
   private async queryGeminiMultiTurn(
@@ -462,6 +478,7 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     signal?: AbortSignal,
     perAttemptTimeoutMs?: number,
     paidSendBudget?: PaidSendBudget,
+    purpose: LlmCallPurpose = 'other',
   ): Promise<ProviderQueryResult> {
     // An observer generation's framing prompt goes out as systemInstruction,
     // its user request as the first user turn (anchorFraming, #3868).
@@ -490,7 +507,7 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     let data = await withRetry<GeminiResponse>(async (attemptSignal) => {
       let response: Response;
       try {
-        response = await this.fetchGenerateContent(url, apiKey, contents, system, maxOutputTokens, clientAttemptId, attemptSignal);
+        response = await this.fetchGenerateContent(url, apiKey, contents, system, maxOutputTokens, clientAttemptId, attemptSignal, purpose, model);
       } catch (networkError: unknown) {
         // Network failures, aborts, DNS, etc.
         const err = networkError instanceof Error ? networkError : new Error(String(networkError));
@@ -560,7 +577,7 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
         const deadline = startReasoningRetryDeadline(signal, perAttemptTimeoutMs);
         try {
           const response = await this.fetchGenerateContent(
-            url, apiKey, contents, system, maxOutputTokens, clientAttemptId, deadline.signal, true,
+            url, apiKey, contents, system, maxOutputTokens, clientAttemptId, deadline.signal, purpose, model, true,
           );
           finalRequestId = response.headers.get('x-goog-request-id') ?? response.headers.get('x-request-id') ?? finalRequestId;
           if (!response.ok) {

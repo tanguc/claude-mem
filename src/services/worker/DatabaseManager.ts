@@ -20,6 +20,7 @@ import { parseRetentionDays } from '../../shared/retention-days.js';
 import type { DBSession } from '../worker-types.js';
 import { ensureLocalDeviceIdentity } from '../sync/local-device-identity.js';
 import { SyncRecoveryReader } from '../sync/SyncRecoveryReader.js';
+import { setLlmCallSink, storeLlmCallSink } from './llm-call-ledger.js';
 import { initializeConflictRecoverySchema, SyncConflictRecovery } from '../sync/SyncConflictRecovery.js';
 
 export class DatabaseManager {
@@ -71,6 +72,8 @@ export class DatabaseManager {
     // the canonical v2 outbox.
     this.sessionStore = new SessionStore(this.db, { syncOpsEnabled: cloudSyncConfigured });
     this.sessionSearch = new SessionSearch(this.db);
+    // The LLM call ledger writes here from now on (llm-call-ledger.ts).
+    setLlmCallSink(storeLlmCallSink(this.sessionStore));
     this.mediaStore = new MediaStore(this.db, DATA_DIR);
     const reconcileMedia = () => {
       // Cleanup rows stay durable on failure and are retried next interval.
@@ -165,6 +168,7 @@ export class DatabaseManager {
     await this.backupManager?.stop();
     this.backupManager = null;
 
+    setLlmCallSink(null);
     // The store prepares hot-path statements on this shared connection. Bun
     // keeps the connection and the database file alive until they are
     // finalized, so drain the cache before the close below.

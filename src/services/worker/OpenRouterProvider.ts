@@ -27,6 +27,7 @@ import {
   type ChatCompletionExchange,
   type StreamLiveness,
 } from './streamed-chat-completion.js';
+import { purposeOfLabelKind } from './llm-call-ledger.js';
 import { buildKeyPool, resolvePoolKeys, retryPolicyForPool, withKeyPool } from '../../shared/api-key-pool.js';
 import {
   OpenAICompatibleProvider,
@@ -1086,6 +1087,7 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
           const requestId = openRouterRequestId(input.headers);
           return classifyOpenRouterError({ ...input, requestUrl: apiUrl, ...(requestId ? { requestId } : {}) });
         },
+        ledger: { provider: 'openrouter', endpoint: 'primary', purpose: purposeOfLabelKind(label?.kind) },
       });
     };
 

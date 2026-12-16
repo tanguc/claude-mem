@@ -28,6 +28,7 @@ import { MAX_WORK_STATE_FIELDS_JSON_CHARS } from '../../../work-view/work-state-
 import { AGENT_LIFECYCLE_LIST, agentStopFields } from '../../../work-view/agent-lifecycle.mjs';
 import { getProjectContext } from '../../../../utils/project-name.js';
 import { chatCompletionsHumanCopyProvider, HumanCopyWorker } from '../../../work-view/human-copy-worker.mjs';
+import { ledgerFetch } from '../../llm-call-ledger.js';
 import { resolveOpenRouterConfig } from '../../OpenRouterProvider.js';
 import { resolveOpenAICompatConfig } from '../../OpenAICompatProvider.js';
 import { resolveOpenAICompatReasoning } from '../../reasoning-budget.js';
@@ -442,6 +443,7 @@ function resolveConfiguredHumanCopyProvider(settingsPath: string): HumanCopyProv
     const fallbackModels = !modelOverride && isOpenRouterApiUrl(config.apiUrl) ? config.fallbackModels : [];
     return withHumanCopyConfigKey(chatCompletionsHumanCopyProvider({
       url: config.apiUrl, apiKey: config.apiKey, model, ...(fallbackModels.length ? { fallbackModels } : {}),
+      fetchImpl: ledgerFetch({ provider: 'openrouter', endpoint: 'primary', model, purpose: 'work_view_copy' }),
     }), ['openrouter', config.apiUrl, config.apiKey, model, fallbackModels]);
   }
   if (selection === 'openai-compatible') {
@@ -451,7 +453,10 @@ function resolveConfiguredHumanCopyProvider(settingsPath: string): HumanCopyProv
     // The observer's reasoning setting for this endpoint applies to card wording too, and a strict server that
     // rejects the field gets one resend without it (the observer's own rule, OpenAICompatProvider).
     const sendReasoningOff = resolveOpenAICompatReasoning(settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING) !== 'on';
-    return withHumanCopyConfigKey(chatCompletionsHumanCopyProvider({ url: config.apiUrl, apiKey: config.apiKey, model, sendReasoningOff }),
+    return withHumanCopyConfigKey(chatCompletionsHumanCopyProvider({
+      url: config.apiUrl, apiKey: config.apiKey, model, sendReasoningOff,
+      fetchImpl: ledgerFetch({ provider: 'openai-compatible', endpoint: 'primary', model, purpose: 'work_view_copy' }),
+    }),
       ['openai-compatible', config.apiUrl, config.apiKey, model, sendReasoningOff]);
   }
   return null;

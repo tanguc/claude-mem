@@ -319,6 +319,7 @@ export class ApiCorpusAgent {
       answer = await askApiTarget(target, prompt, {
         systemPrompt: this.systemPrompt(corpus),
         abortSignal: callOptions.abortController?.signal,
+        purpose: 'knowledge',
       });
     } catch (error) {
       throw this.providerError('query', error);

@@ -20,6 +20,8 @@ import {
 import type { ObservationSearchResult, SessionSummarySearchResult } from './types.js';
 import { computeObservationContentHash, computeLegacyObservationContentHash, computeObservationDetailsHash, hasStorableTitle, type ObservationDetails } from './observations/store.js';
 import { parseFileList, replaceObservationFileIndex } from './observations/files.js';
+import { createLlmCallsSchema, insertLlmCall, INSERT_LLM_CALL_SQL, pruneLlmCalls, summarizeLlmCalls, type LlmUsageReport, type LlmUsageWindow } from './llm-calls.js';
+import type { LlmCallRecord } from '../worker/llm-call-ledger.js';
 import { seedReinforcement, reinforceObservation } from '../reinforcement/persist.js';
 import {
   createToolUsesSchema,
@@ -355,6 +357,29 @@ export class SessionStore {
     this.ensureNativePromptIdentity();
     this.ensureObservationFileIndex();
     ensureMediaSchema(this.db);
+    this.ensureLlmCallsTable();
+  }
+
+  // v76, llm_calls: the LLM call ledger (sqlite/llm-calls.ts). A new table
+  // with its own index, guarded by CREATE ... IF NOT EXISTS; local only.
+  private ensureLlmCallsTable(): void {
+    createLlmCallsSchema(this.db);
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(76, new Date().toISOString());
+  }
+
+  /** Append one LLM call ledger row (llm-call-ledger.ts). */
+  recordLlmCall(record: LlmCallRecord): void {
+    insertLlmCall(this.cachedStatement(INSERT_LLM_CALL_SQL), record);
+  }
+
+  /** Drop one bounded batch of ledger rows past retention. */
+  pruneLlmCalls(nowMs: number = Date.now()): number {
+    return pruneLlmCalls(this.db, nowMs);
+  }
+
+  /** GET /api/llm-usage: the ledger summed over a window. */
+  getLlmUsage(window: LlmUsageWindow, nowMs: number = Date.now()): LlmUsageReport {
+    return summarizeLlmCalls(this.db, window, nowMs);
   }
 
   /**
