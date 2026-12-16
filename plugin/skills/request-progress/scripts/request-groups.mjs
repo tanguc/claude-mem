@@ -1162,6 +1162,7 @@ var init_SettingsDefaultsManager = __esm({
         // CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER; malformed, it is ignored as a whole
         // with one warning. File/env only (it can hold keys). '' = off.
         CLAUDE_MEM_OBSERVER_FALLBACKS: "",
+        CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS: "",
         CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: "0.95",
         // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: "0.93",
