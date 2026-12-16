@@ -44,8 +44,9 @@ let deleteAttempts = 0;
 // A chroma-mcp outage: mutations fail the way "connection in backoff" did.
 let failDeletes = false;
 let beforeDelete: ((ids: string[]) => Promise<void>) | null = null;
-// The listener ChromaSync registers for the manager's recovery edge.
-let recoveryListener: (() => void) | null = null;
+// The listeners ChromaSync registers for the manager's recovery edge (the
+// cleanup drain and the backfill sweep), deduplicated like the real manager.
+const recoveryListeners = new Set<() => void>();
 
 mock.module('../../../src/services/sync/ChromaMcpManager.js', () => ({
   ChromaMcpManager: {
@@ -54,9 +55,9 @@ mock.module('../../../src/services/sync/ChromaMcpManager.js', () => ({
       // The manager reports a successful reconnect here; the real one does the
       // same after a failed connection (see ChromaMcpManager.ensureConnected).
       onConnectionRecovered: (listener: () => void) => {
-        recoveryListener = listener;
+        recoveryListeners.add(listener);
         return () => {
-          if (recoveryListener === listener) recoveryListener = null;
+          recoveryListeners.delete(listener);
         };
       },
       callTool: async (tool: string, args: any) => {
@@ -114,13 +115,13 @@ function readStateFile(): Record<string, any> {
  * The two queries the sweep makes with no projects to backfill: the project
  * union, and the per-doc-type "does this row exist again" guard.
  */
-function makeStore(options: { existingRows?: Array<{ table: string; id: number }> } = {}): SessionStore {
+function makeStore(options: { existingRows?: Array<{ table: string; id: number }>; onProjectQuery?: () => void } = {}): SessionStore {
   const existingRows = options.existingRows ?? [];
   return {
     db: {
       prepare(query: string) {
         if (query.includes('observation_projects')) {
-          return { all: () => [] };
+          return { all: () => { options.onProjectQuery?.(); return []; } };
         }
         if (query.includes('SELECT 1 AS found FROM')) {
           const table = /FROM (\w+)/.exec(query)?.[1] ?? '';
@@ -143,10 +144,10 @@ const sweepWith = (store: SessionStore) => ChromaSync.backfillAllProjects(store)
  * worker startup. The retry it starts is async, so tests poll for its effect.
  */
 function recoverConnection(): void {
-  if (!recoveryListener) {
+  if (recoveryListeners.size === 0) {
     throw new Error('ChromaSync never subscribed to the chroma-mcp recovery edge');
   }
-  recoveryListener();
+  for (const listener of recoveryListeners) listener();
 }
 
 async function eventually(predicate: () => boolean): Promise<void> {
@@ -165,7 +166,11 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // A recovery also starts a backfill sweep in the background; let the last
+  // test's sweep end so it cannot hold the lane in this one.
+  failDeletes = false;
+  await eventually(() => !(ChromaSync as unknown as { backfillInProgress: boolean }).backfillInProgress);
   previousDataDir = process.env.CLAUDE_MEM_DATA_DIR;
   dataDir = mkdtempSync(join(tmpdir(), 'claude-mem-row-cleanup-retry-'));
   process.env.CLAUDE_MEM_DATA_DIR = dataDir;
@@ -175,7 +180,7 @@ beforeEach(() => {
   deleteAttempts = 0;
   failDeletes = false;
   beforeDelete = null;
-  recoveryListener = null;
+  recoveryListeners.clear();
 });
 
 afterEach(() => {
@@ -600,5 +605,39 @@ describe('post-delete Chroma cleanup retry (#5664)', () => {
     recoverConnection();
     await eventually(() => ChromaSyncState.getPendingRowDeletes().length === 0);
     expect(deleteCalls).toEqual([['summary_4_request']]);
+  });
+  it('sweeps every project when Chroma recovers, so writes refused in the outage go out without a restart', async () => {
+    let sweeps = 0;
+    ChromaSync.registerBackfillStore(makeStore({ onProjectQuery: () => { sweeps += 1; } }));
+
+    recoverConnection();
+
+    await eventually(() => sweeps === 1);
+  });
+
+  it('runs one more sweep when Chroma recovers during a sweep', async () => {
+    let sweeps = 0;
+    const store = makeStore({ onProjectQuery: () => { sweeps += 1; } });
+    ChromaSync.registerBackfillStore(store);
+    const retryStarted = deferred();
+    const retryFinished = deferred();
+    liveDocuments = [{ id: 'obs_7_narrative', doc_type: 'observation', sqlite_id: 7 }];
+    seedStateFile({ [PENDING_DELETES_KEY]: [{ docType: 'observation', sqliteId: 7 }] });
+    // Hold the sweep in its opening cleanup pass.
+    beforeDelete = async () => { retryStarted.resolve(); await retryFinished.promise; };
+    const running = sweepWith(store);
+    await retryStarted.promise;
+    beforeDelete = null;
+    expect(sweeps).toBe(1);
+
+    // A reconnect while that sweep owns the lane must not start a second one
+    // beside it, but the running sweep runs once more when it is done.
+    recoverConnection();
+    await Bun.sleep(20);
+    expect(sweeps).toBe(1);
+
+    retryFinished.resolve();
+    await running;
+    expect(sweeps).toBe(2);
   });
 });

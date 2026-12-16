@@ -103,7 +103,12 @@ const CHROMA_UV_BUILDS_SCRATCH_SWEEP_PAUSE_MS = 5_000;
 // alive" escalates to a hard kill against a process that already exited —
 // which is what SIGKILLs `uv` mid-build and leaks its scratch dir (#3540).
 const CHROMA_EXIT_OBSERVE_TIMEOUT_MS = 1_000;
+// Reconnect backoff after a failed connection: 10 s, doubling per consecutive
+// failure up to 5 min, reset by the next successful connect. A flat 10 s gate
+// respawned uvx + python about every 20 s for as long as a remote Chroma was
+// down (46 spawns and ~400 warnings in a 15 min outage drill).
 const RECONNECT_BACKOFF_MS = 10_000;
+const RECONNECT_BACKOFF_MAX_MS = 5 * 60_000;
 const CHROMA_WRITER_LOCK_FILENAME = '.claude-mem-chroma-writer.lock';
 // An unparseable lock (typically a 0-byte file left by a crash mid-write) has no
 // owner to probe; once it is this old no concurrent writer is still filling it in.
@@ -319,6 +324,8 @@ export class ChromaMcpManager {
   private transport: StdioClientTransport | null = null;
   private connected: boolean = false;
   private lastConnectionFailureTimestamp: number = 0;
+  /** Connection failures since the last successful connect; sizes the reconnect backoff. */
+  private consecutiveConnectionFailures: number = 0;
   /** A connection failure has been recorded and its recovery not reported yet. */
   private recoveryPending: boolean = false;
   /**
@@ -433,8 +440,9 @@ export class ChromaMcpManager {
     }
 
     const timeSinceLastFailure = Date.now() - this.lastConnectionFailureTimestamp;
-    if (this.lastConnectionFailureTimestamp > 0 && timeSinceLastFailure < RECONNECT_BACKOFF_MS) {
-      throw new ChromaUnavailableError(`chroma-mcp connection in backoff (${Math.ceil((RECONNECT_BACKOFF_MS - timeSinceLastFailure) / 1000)}s remaining)`);
+    const backoffMs = this.reconnectBackoffMs();
+    if (this.lastConnectionFailureTimestamp > 0 && timeSinceLastFailure < backoffMs) {
+      throw new ChromaUnavailableError(`chroma-mcp connection in backoff (${Math.ceil((backoffMs - timeSinceLastFailure) / 1000)}s remaining)`);
     }
 
     if (this.connecting) {
@@ -452,6 +460,7 @@ export class ChromaMcpManager {
         throw error;
       }
       this.lastConnectionFailureTimestamp = Date.now();
+      this.consecutiveConnectionFailures += 1;
       this.recoveryPending = true;
       if (error instanceof ChromaUnavailableError) {
         // Chroma being unavailable is transient and already handled downstream
@@ -471,10 +480,17 @@ export class ChromaMcpManager {
         this.connecting = null;
       }
     }
+    this.consecutiveConnectionFailures = 0;
     // This attempt connected after a recorded failure: the recovery edge. A
     // listener may start work synchronously, so it runs after the attempt has
     // fully settled.
     this.reportConnectionRecovered();
+  }
+
+  /** The reconnect gate after the latest failure: 10 s doubling per consecutive failure, capped at 5 min. */
+  private reconnectBackoffMs(): number {
+    const doublings = Math.max(0, this.consecutiveConnectionFailures - 1);
+    return Math.min(RECONNECT_BACKOFF_MS * 2 ** Math.min(doublings, 16), RECONNECT_BACKOFF_MAX_MS);
   }
 
   /**
@@ -727,6 +743,7 @@ export class ChromaMcpManager {
       this.client = null;
       this.transport = null;
       this.lastConnectionFailureTimestamp = Date.now();
+      this.consecutiveConnectionFailures += 1;
       this.recoveryPending = true;
 
       // Direct child (uvx) emitted close, but on Linux the grandchildren

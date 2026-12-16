@@ -423,6 +423,15 @@ function requestPendingRowDeleteDrain(): void {
   ChromaSync.requestPendingRowDeleteDrain();
 }
 
+/**
+ * The listener that re-runs the backfill sweep when chroma-mcp comes back, so
+ * rows whose writes failed during the outage reach Chroma without a worker
+ * restart. Module-level for the same no-stacking reason as the drain listener.
+ */
+function requestBackfillAfterRecovery(): void {
+  ChromaSync.requestBackfillAfterRecovery();
+}
+
 export class ChromaSync {
   private project: string;
   private collectionName: string;
@@ -621,6 +630,30 @@ export class ChromaSync {
     // days, and the records are the documents' only way out. The listener is a
     // module-level function so repeated registration cannot stack calls.
     ChromaMcpManager.getInstance().onConnectionRecovered(requestPendingRowDeleteDrain);
+    // Writes refused during an outage stay pending or above the watermark, and
+    // only a sweep sends them. Without this, a worker that outlives the outage
+    // keeps them out of Chroma until its next start (seen in a 2026-12-16 drill:
+    // 402 rows waited until a manual restart). Registered after the drain so
+    // the sweep finds the drain running and waits for it.
+    ChromaMcpManager.getInstance().onConnectionRecovered(requestBackfillAfterRecovery);
+  }
+
+  /**
+   * Chroma came back: sweep every project for rows the outage left behind. A
+   * sweep already running gets one more pass when it finishes, because rows it
+   * already walked past during the outage were left pending.
+   */
+  static requestBackfillAfterRecovery(): void {
+    const store = ChromaSync.backfillStore;
+    if (!store) return;
+    if (ChromaSync.backfillInProgress) {
+      ChromaSync.backfillRerunRequested = true;
+      return;
+    }
+    void ChromaSync.backfillAllProjects(store).catch((error) => {
+      logger.error('CHROMA_SYNC', 'Backfill after reconnect failed; the next reconnect or worker start retries it', {},
+        error instanceof Error ? error : new Error(String(error)));
+    });
   }
 
   /**
@@ -2632,6 +2665,9 @@ export class ChromaSync {
   /** Guard flag to prevent overlapping backfill runs from fire-and-forget callers. */
   private static backfillInProgress = false;
 
+  /** A reconnect arrived during a sweep: run one more sweep once it ends. */
+  private static backfillRerunRequested = false;
+
   /**
    * Backfill every project that has indexable rows in SQLite (observations,
    * summaries or session-joined prompts) but may be missing from Chroma.
@@ -2672,6 +2708,11 @@ export class ChromaSync {
           if (ChromaSync.pendingDeleteDrainRequested) {
             ChromaSync.pendingDeleteDrainRequested = false;
             await ChromaSync.runPendingRowDeleteDrain(store);
+          }
+          if (ChromaSync.backfillRerunRequested) {
+            ChromaSync.backfillRerunRequested = false;
+            logger.info('CHROMA_SYNC', 'Chroma reconnected during the sweep; sweeping again for rows it left pending');
+            continue;
           }
           return completed;
         }
@@ -2760,6 +2801,8 @@ export class ChromaSync {
     // backfill — the records stay for the next sweep or recovery. This pass
     // also serves a recovery that asked for one before the sweep started.
     ChromaSync.pendingDeleteDrainRequested = false;
+    // Nothing is walked yet, so this sweep covers a reconnect that came first.
+    ChromaSync.backfillRerunRequested = false;
     await ChromaSync.runPendingRowDeleteDrain(store);
 
     // Process projects in chunks of BACKFILL_CONCURRENCY_LIMIT to bound

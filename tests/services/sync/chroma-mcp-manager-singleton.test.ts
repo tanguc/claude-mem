@@ -1772,6 +1772,40 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     }
   });
 
+  it('doubles the reconnect backoff per consecutive failure, capped at 5 min, and resets it on success', async () => {
+    const mgr = ChromaMcpManager.getInstance();
+    const internals = mgr as unknown as { lastConnectionFailureTimestamp: number };
+    const backoffSeconds = async (): Promise<number> => {
+      const error = await mgr.callTool('chroma_list_collections', { limit: 1 }).catch(e => e as Error);
+      const match = /connection in backoff \((\d+)s remaining\)/.exec(String((error as Error)?.message));
+      if (!match) throw new Error(`expected a backoff error, got: ${String(error)}`);
+      return Number(match[1]);
+    };
+    const failOnce = async () => {
+      internals.lastConnectionFailureTimestamp = 0;
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 }))
+        .rejects.toBeInstanceOf(ChromaUnavailableError);
+    };
+
+    prewarmSpawnBehavior = 'failure';
+    const seen: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      await failOnce();
+      seen.push(await backoffSeconds());
+    }
+    expect(seen).toEqual([10, 20, 40, 80]);
+
+    const capped = mgr as unknown as { consecutiveConnectionFailures: number };
+    capped.consecutiveConnectionFailures = 40;
+    expect(await backoffSeconds()).toBe(300);
+
+    // One successful connect resets the count: the next outage starts at 10 s.
+    prewarmSpawnBehavior = 'success';
+    internals.lastConnectionFailureTimestamp = 0;
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    expect(capped.consecutiveConnectionFailures).toBe(0);
+  });
+
   it('keeps the MCP 1.6 Pydantic compatibility bound in prewarm and transport launches', async () => {
     const mgr = ChromaMcpManager.getInstance();
     await mgr.callTool('chroma_list_collections', { limit: 1 });
