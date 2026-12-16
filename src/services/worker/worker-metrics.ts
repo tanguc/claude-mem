@@ -381,7 +381,11 @@ export function recordLatency(op: RecordedLatencyOp, durationMs: number, ok: boo
 }
 
 /** Time `fn` as `op`: a rejection counts as an error and is rethrown unchanged. */
-export async function timeLatency<T>(op: RecordedLatencyOp | null, fn: () => Promise<T>): Promise<T> {
+export async function timeLatency<T>(
+  op: RecordedLatencyOp | null,
+  fn: () => Promise<T>,
+  isAnswer?: (error: unknown) => boolean,
+): Promise<T> {
   if (!op) return fn();
   const startedAt = performance.now();
   try {
@@ -389,9 +393,20 @@ export async function timeLatency<T>(op: RecordedLatencyOp | null, fn: () => Pro
     recordLatency(op, performance.now() - startedAt, true);
     return value;
   } catch (error) {
-    recordLatency(op, performance.now() - startedAt, false);
+    // `isAnswer`: a rejection the caller expects and handles, timed as a served call
+    recordLatency(op, performance.now() - startedAt, isAnswer?.(error) === true);
     throw error;
   }
+}
+
+/**
+ * chroma_add_documents refusing ids that already exist: ChromaSync reconciles
+ * those with an update (hundreds a day during resyncs), so it is an answer,
+ * not a failed write.
+ */
+export function isChromaDuplicateIdRefusal(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('already exist');
 }
 
 /**

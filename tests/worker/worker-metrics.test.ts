@@ -3,7 +3,7 @@ import { SessionStore } from '../../src/services/sqlite/SessionStore.js';
 import { MetricsRoutes, type MetricsRouteDeps } from '../../src/services/worker/http/routes/MetricsRoutes.js';
 import {
   LATENCY_OPS, SampleRing, WorkerMetrics, chromaLatencyOp, parseMetricsWindow, percentile,
-  timeLatency, timedHandler, workerMetrics,
+  timeLatency, timedHandler, workerMetrics, isChromaDuplicateIdRefusal,
   type ChromaSnapshot, type LlmCallSample, type QueueSnapshot,
 } from '../../src/services/worker/worker-metrics.js';
 import type { LlmCallRecord } from '../../src/services/worker/llm-call-ledger.js';
@@ -188,6 +188,16 @@ describe('timing helpers', () => {
     await expect(timeLatency('chroma.query', async () => { throw new Error('boom'); })).rejects.toThrow('boom');
     expect(count('chroma.query')).toBe(before + 2);
     expect(count('chroma.query', true)).toBe(errorsBefore + 1);
+  });
+
+  it('timeLatency counts a duplicate-id refusal as an answered write, still rethrown', async () => {
+    const before = count('chroma.write');
+    const errorsBefore = count('chroma.write', true);
+    const duplicate = new Error('Expected IDs to be unique, IDs already exist in collection');
+    await expect(timeLatency('chroma.write', async () => { throw duplicate; }, isChromaDuplicateIdRefusal)).rejects.toBe(duplicate);
+    await expect(timeLatency('chroma.write', async () => { throw new Error('connection closed'); }, isChromaDuplicateIdRefusal)).rejects.toThrow('connection closed');
+    expect(count('chroma.write')).toBe(before + 2);
+    expect(count('chroma.write', true)).toBe(errorsBefore + 1);
   });
 
   it('timeLatency with no op only runs the call', async () => {

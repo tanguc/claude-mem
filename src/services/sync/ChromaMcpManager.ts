@@ -21,7 +21,7 @@ import { getSupervisor } from '../../supervisor/index.js';
 import { captureProcessName, captureProcessStartToken, isSameProcess, isSameProcessName, isSameProcessStartToken, isPidAlive, normalizeProcessName } from '../../supervisor/process-registry.js';
 import { clearDependencyStatus, recordChromaVectorSearchUnavailable, recordUvxVectorSearchUnavailable } from '../../shared/dependency-health.js';
 import { ChromaDeleteOutcomeUnknownError, ChromaUnavailableError } from '../worker/search/errors.js';
-import { chromaLatencyOp, timeLatency } from '../worker/worker-metrics.js';
+import { chromaLatencyOp, isChromaDuplicateIdRefusal, timeLatency } from '../worker/worker-metrics.js';
 import type { ChromaCollectionDrop } from './ChromaSync.js';
 
 const execFileAsync = promisify(execFile);
@@ -1657,6 +1657,7 @@ export class ChromaMcpManager {
     return timeLatency(
       chromaLatencyOp(toolName, ChromaMcpManager.isMutationTool(toolName)),
       () => this.sendConnectedToolCall(toolName, toolArguments, callGeneration, ownsCancelledStdinProbe),
+      isChromaDuplicateIdRefusal,
     );
   }
 
