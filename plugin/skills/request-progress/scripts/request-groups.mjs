@@ -1142,8 +1142,8 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: "",
         CLAUDE_MEM_OPENAI_COMPAT_REASONING: "",
         // off | on. Empty = off: every openai-compatible request sends reasoning:{enabled:false}. "on" leaves reasoning to the endpoint.
-        CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE: "1",
-        // Queued same-context events per observer prompt (1-32); opt-in.
+        CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE: "8",
+        // Queued same-context events per observer prompt (1-32), taken only when already buffered and further bounded by the output-token cap (OUTPUT_TOKENS_PER_BATCHED_EVENT). 1 = one event per prompt.
         CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: "claude",
         // 'claude' (the Anthropic plan; '' means this too) | 'codex' (the local Codex CLI's ChatGPT login) | 'gemini' | 'openrouter' | 'openai-compatible' | 'off': where observer work goes while the selected provider cannot serve (spent allowance, rate limit or over capacity past its retries, outage, repeated unusable replies). Claude is used only when a Claude login or key exists; Codex only when a ChatGPT login exists. Values: QUOTA_FALLBACK_OPTIONS in src/ui/provider-options.ts
         CLAUDE_MEM_QUOTA_FALLBACK_MODEL: "",
