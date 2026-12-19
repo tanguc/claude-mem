@@ -807,6 +807,13 @@ function errorText(error: unknown): string {
   return `${error.message}\n${cause}`;
 }
 
+/**
+ * Output tokens one batched event is assumed to need. Live single-event
+ * observer replies measured p50 ~1,050 and p90 ~1,800 tokens, so the default
+ * 8,192-token cap takes five events and the 4,096 default two.
+ */
+export const OUTPUT_TOKENS_PER_BATCHED_EVENT = 1_500;
+
 export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatConfig> {
   protected readonly providerName = 'OpenAI-compatible';
   protected readonly syntheticIdPrefix = 'openai-compat';
@@ -870,12 +877,18 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
   /** Extend this turn with already-queued events; normal confirm/reset covers every claim. */
   protected override observationTurnPrompt(session: ActiveSession, first: PendingMessageWithId, prompt: ObservationPromptParts): string {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const count = boundedInteger(settings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, 1, 32);
+    // A reply cut at the output cap keeps its whole blocks and loses the
+    // tail, so a batch only takes as many events as the cap can answer.
+    const count = Math.min(
+      boundedInteger(settings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, 1, 32),
+      Math.max(1, Math.floor(resolveObserverMaxOutputTokens(USER_SETTINGS_PATH) / OUTPUT_TOKENS_PER_BATCHED_EVENT)),
+    );
     const fieldMaxChars = observationFieldMaxChars(session.observerContextWindowTokens);
     // Like the Claude observer, add events only within two window-aware field
     // caps. The first event keeps its normal condensation/rendering path.
     const maxChars = 2 * fieldMaxChars;
     let combined = renderObservationPrompt(prompt);
+    let events = 1;
     for (let size = 1; size < count; size++) {
       let addition = '';
       const next = this.sessionManager.claimNextObservation(session.sessionDbId, candidate => {
@@ -895,6 +908,13 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       });
       if (!next) break;
       combined += '\n\n' + addition;
+      events++;
+    }
+    if (events > 1) {
+      logger.info('SDK', 'Batched queued observations into one observer turn', {
+        sessionId: session.sessionDbId, events, chars: combined.length,
+        pending: this.sessionManager.getMessageBuffer().getPendingCount(session.sessionDbId) - events,
+      });
     }
     return combined;
   }

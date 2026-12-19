@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
-import { OpenAICompatProvider, resolveOpenAICompatConfig } from '../../src/services/worker/OpenAICompatProvider.js';
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { OpenAICompatProvider, OUTPUT_TOKENS_PER_BATCHED_EVENT, resolveOpenAICompatConfig } from '../../src/services/worker/OpenAICompatProvider.js';
+import { ObserverInputQueue } from '../../src/shared/observer-input-queue.js';
+import { logger } from '../../src/utils/logger.js';
 import { OpenRouterProvider } from '../../src/services/worker/OpenRouterProvider.js';
 import { GeminiProvider } from '../../src/services/worker/GeminiProvider.js';
 import { SessionManager } from '../../src/services/worker/SessionManager.js';
@@ -14,28 +19,32 @@ import type { PendingMessage, PendingMessageWithId } from '../../src/services/wo
 const SETTING = 'CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE';
 const stores: SessionStore[] = [];
 const servers: ReturnType<typeof Bun.serve>[] = [];
+const dirs: string[] = [];
 const originalLoad = SettingsDefaultsManager.loadFromFile;
 afterEach(() => {
   SettingsDefaultsManager.loadFromFile = originalLoad;
   mock.restore();
   for (const server of servers.splice(0)) server.stop(true);
   for (const store of stores.splice(0)) store.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function harness(count: unknown = '4', contextWindowTokens?: number) {
+function harness(count: unknown = '4', contextWindowTokens?: number, queue: ObserverInputQueue | null = null) {
   ModeManager.getInstance().loadMode('code');
   const settings = { ...SettingsDefaultsManager.getAllDefaults(), [SETTING]: count,
     CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_OPENAI_COMPAT_MODEL: 'batch-fixture',
     CLAUDE_MEM_OPENAI_COMPAT_PRESET: 'custom', CLAUDE_MEM_OPENAI_COMPAT_BASE_URL: 'http://127.0.0.1:1/v1',
     CLAUDE_MEM_OPENAI_COMPAT_API_KEY: '', CLAUDE_MEM_TIER_ROUTING_ENABLED: 'false',
     CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED: 'false',
+    // High enough that the output-token bound does not cut the batch sizes under test.
+    CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS: '65536',
   };
   SettingsDefaultsManager.loadFromFile = (() => settings) as typeof originalLoad;
   const store = new SessionStore(':memory:');
   stores.push(store);
   const sessionDbId = store.createSDKSession('batch-session', 'batch-project', 'inspect files');
   store.ensureMemorySessionIdRegistered(sessionDbId, 'batch-memory');
-  const manager = new SessionManager(null as any);
+  const manager = new SessionManager(null as any, undefined, queue);
   const session: any = { sessionDbId, contentSessionId: 'batch-session', memorySessionId: 'batch-memory',
     project: 'batch-project', platformSource: 'claude', abortController: new AbortController(),
     claimedMessageIds: [], earliestPendingTimestamp: null, conversationHistory: [], lastPromptNumber: 1,
@@ -246,5 +255,122 @@ describe('OpenAI-compatible observation batching (#4967)', () => {
     expect(runs[0].requests).toBe(8);
     expect(runs[1].requests).toBe(2);
     expect(runs[1].titles).toEqual(runs[0].titles);
+  });
+  it('batches already queued events by default', () => {
+    const h = harness(SettingsDefaultsManager.getAllDefaults()[SETTING]);
+    const ids = Array.from({ length: 10 }, (_, i) => h.enqueue({ tool_response: `event-${i}` }));
+    h.render(h.first());
+    expect(h.session.claimedMessageIds).toEqual(ids.slice(0, 8));
+  });
+
+  it('sends a lone queued event exactly as before with the default batch size', () => {
+    const h = harness(SettingsDefaultsManager.getAllDefaults()[SETTING]);
+    h.enqueue();
+    const first = h.first();
+    expect(h.render(first)).toBe(renderObservationPrompt(h.parts(first)));
+    expect(h.session.claimedMessageIds).toEqual([first._persistentId]);
+  });
+
+  for (const [cap, expected] of [['8192', 5], ['4096', 2], ['1000', 1]] as const) {
+    it(`takes at most ${expected} events under a ${cap}-token output cap`, () => {
+      const h = harness('8');
+      h.settings.CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS = cap;
+      const ids = Array.from({ length: 8 }, (_, i) => h.enqueue({ tool_response: `event-${i}` }));
+      const first = h.first();
+      const prompt = h.render(first);
+      expect(h.session.claimedMessageIds).toEqual(ids.slice(0, expected));
+      expect(Math.floor(Number(cap) / OUTPUT_TOKENS_PER_BATCHED_EVENT) || 1).toBe(expected);
+      if (expected === 1) expect(prompt).toBe(renderObservationPrompt(h.parts(first)));
+    });
+  }
+
+  it('logs how many events one observer turn carries', () => {
+    const h = harness('3');
+    const info = spyOn(logger, 'info');
+    h.enqueue(); h.enqueue(); h.enqueue(); h.enqueue();
+    h.render(h.first());
+    const call = info.mock.calls.find(args => args[1] === 'Batched queued observations into one observer turn');
+    expect(call?.[2]).toMatchObject({ sessionId: h.session.sessionDbId, events: 3, pending: 1 });
+  });
+
+  function durableHarness(count = '3') {
+    const dir = mkdtempSync(join(tmpdir(), 'openai-compat-batch-'));
+    dirs.push(dir);
+    const queue = new ObserverInputQueue(join(dir, 'observer-queue'));
+    const h = harness(count, undefined, queue);
+    const keys: string[] = [];
+    const ids: number[] = [];
+    const enqueueDurable = (i: number) => {
+      const { key } = queue.write('observation', { contentSessionId: 'batch-session', platformSource: 'claude',
+        toolName: 'Read', toolInput: { file_path: `src/file-${i}.ts` }, toolResponse: `batch-event-${i}`, cwd: '/batch-project' });
+      keys.push(key);
+      ids.push(h.enqueue({ tool_input: { file_path: `src/file-${i}.ts` }, tool_response: `batch-event-${i}`, durableKey: key }));
+    };
+    return { ...h, queue, keys, ids, enqueueDurable };
+  }
+
+  const observationsFor = (lastTurn: string) => [...lastTurn.matchAll(/batch-event-(\d+)/g)].map(match => Number(match[1]))
+    .map(id => `<observation><type>discovery</type><title>event-${id}</title>
+      <narrative>Fixture finding ${id}</narrative><facts><fact>Finding ${id}</fact></facts>
+      <concepts><concept>how-it-works</concept></concepts></observation>`).join('\n');
+
+  it('removes the durable file of every batched event only after the reply is stored', async () => {
+    const h = durableHarness('3');
+    for (let i = 0; i < 4; i++) h.enqueueDurable(i);
+    let filesDuringSend: boolean[] = [];
+    h.provider.query = async (history: Array<{ content: string }>) => {
+      filesDuringSend = h.keys.map(key => h.queue.has(key));
+      return { content: observationsFor(history.at(-1)!.content) };
+    };
+    await h.process(h.first());
+    expect(filesDuringSend).toEqual([true, true, true, true]);
+    expect(h.keys.map(key => h.queue.has(key))).toEqual([false, false, false, true]);
+    expect(h.keys.some(key => h.queue.isHeld(key))).toBe(false);
+    const titles = (h.store.db.prepare('SELECT title FROM observations ORDER BY id').all() as Array<{ title: string }>).map(row => row.title);
+    expect(titles).toEqual(['event-0', 'event-1', 'event-2']);
+    expect(h.session.claimedMessageIds).toEqual([]);
+  });
+
+  it('keeps every durable file of a batch whose send failed, neither held nor removed', async () => {
+    const h = durableHarness('3');
+    for (let i = 0; i < 3; i++) h.enqueueDurable(i);
+    h.provider.query = async () => { throw new ClassifiedProviderError('fixture failure', { kind: 'transient', cause: null }); };
+    await expect(h.process(h.first())).rejects.toThrow('fixture failure');
+    await h.manager.resetProcessingToPending(h.session.sessionDbId);
+    expect(h.keys.map(key => h.queue.has(key))).toEqual([true, true, true]);
+    expect(h.keys.some(key => h.queue.isHeld(key))).toBe(false);
+    expect(h.keys.map(key => h.queue.read(key)?.inFlightSinceEpochMs ?? null)).toEqual([null, null, null]);
+  });
+
+  it('sends a refused batch whole to the refusal chain and stores every answer', async () => {
+    const h = durableHarness('3');
+    const primaryTurns: number[][] = [];
+    const fallbackTurns: number[][] = [];
+    const eventsOf = (turn: string) => [...turn.matchAll(/batch-event-(\d+)/g)].map(match => Number(match[1]));
+    const primary = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
+      const body = await request.json() as { messages: Array<{ content: string }> };
+      primaryTurns.push(eventsOf(body.messages.at(-1)!.content));
+      return Response.json({ error: { message: 'claude refusal (cyber): Cyber safeguards flagged this message.', type: 'refusal' } });
+    } });
+    const fallback = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
+      const body = await request.json() as { messages: Array<{ content: string }> };
+      const lastTurn = body.messages.at(-1)!.content;
+      fallbackTurns.push(eventsOf(lastTurn));
+      return Response.json({ choices: [{ message: { role: 'assistant', content: observationsFor(lastTurn) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+    } });
+    servers.push(primary, fallback);
+    h.settings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL = `http://127.0.0.1:${primary.port}/v1`;
+    h.settings.CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS = JSON.stringify([
+      { name: 'fixture', base_url: `http://127.0.0.1:${fallback.port}/v1`, model: 'fallback-model', api_key: 'fixture-key' },
+    ]);
+    for (let i = 0; i < 4; i++) h.enqueueDurable(i);
+    await h.process(h.first());
+    expect(primaryTurns).toEqual([[0, 1, 2]]);
+    expect(fallbackTurns).toEqual([[0, 1, 2]]);
+    const titles = (h.store.db.prepare('SELECT title FROM observations ORDER BY id').all() as Array<{ title: string }>).map(row => row.title);
+    expect(titles).toEqual(['event-0', 'event-1', 'event-2']);
+    expect(h.keys.map(key => h.queue.has(key))).toEqual([false, false, false, true]);
+    expect(h.buffer.getPendingCount(h.session.sessionDbId)).toBe(1);
   });
 });

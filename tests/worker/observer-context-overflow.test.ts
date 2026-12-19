@@ -115,6 +115,8 @@ function makeQueue(session: ActiveSession, messages: unknown[]) {
       return 0;
     }),
     getClaimedMessages: () => [],
+    // One event per turn here: nothing else is queued to batch with it.
+    claimNextObservation: () => null,
     getMessageBuffer: () => ({ getPendingCount: () => pending.length }),
     removeSessionImmediate: mock(() => {}),
   };
