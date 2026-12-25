@@ -66,6 +66,9 @@ const BLOCKED_ENV_VARS = [
                              // alone (no token) was enough to trigger the OAuth-skip path,
                              // sending the subprocess to a proxy with no credentials.
                              // Re-injected from ~/.claude-mem/.env when configured.
+  'ANTHROPIC_CUSTOM_HEADERS', // Can hold a key: a worker started from a session with its own gateway key
+                             // sent that key beside the one in ~/.claude-mem/.env, and a gateway that
+                             // binds keys to accounts refused both.
   'ANTHROPIC_FALLBACK_API_KEY', // Read by claude-mem only: a shell-exported copy never reaches
                              // the CLI. A quota-fallback run injects it as ANTHROPIC_API_KEY.
   'CLAUDECODE',              // Prevent "cannot be launched inside another Claude Code session" error

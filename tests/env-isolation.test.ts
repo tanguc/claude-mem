@@ -1110,3 +1110,17 @@ describe('#6319: a stored login the observer cannot use is loud', () => {
     expect(unusableLogin).toBeNull();
   });
 });
+
+describe('inherited custom headers', () => {
+  it('never reach the subprocess, they can hold the key of the session that started the worker', () => {
+    const before = process.env.ANTHROPIC_CUSTOM_HEADERS;
+    process.env.ANTHROPIC_CUSTOM_HEADERS = 'X-Api-Key: session-key';
+    try {
+      expect(buildIsolatedEnv().ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect(buildIsolatedEnv(false).ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    } finally {
+      if (before === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
+      else process.env.ANTHROPIC_CUSTOM_HEADERS = before;
+    }
+  });
+});
