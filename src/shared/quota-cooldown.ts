@@ -40,6 +40,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { randomUUID } from 'crypto';
 import { dirname, join } from 'path';
 import { paths } from './paths.js';
+import { isRouteBreakerKey } from './observer-fallbacks.js';
 import { logger } from '../utils/logger.js';
 import { resolveConfigDirProfileKey } from './EnvManager.js';
 import {
@@ -666,7 +667,8 @@ export function syncObserverHealthQuotaCooldown(
     for (const state of cooldowns.values()) {
       // Neither the gateway's claim holder nor a refused credential is a quota
       // pause to announce (see isClaimOnly and QuotaCooldownState.cause).
-      if (isClaimOnly(state) || state.cause === 'auth') continue;
+      // Nor is an observer route: it holds back only the sessions routed to it.
+      if (isClaimOnly(state) || state.cause === 'auth' || isRouteBreakerKey(state.provider)) continue;
       const until = state.armedAtMs + (cooldownMs ?? resolveQuotaCooldownMs(state.window));
       if (until <= nowMs) continue;
       holds.push({

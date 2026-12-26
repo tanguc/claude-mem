@@ -1,6 +1,7 @@
 
 import type { EventHandler, NormalizedHookInput, HookResult } from '../types.js';
 import { spoolHookEvent } from '../spool-hook-event.js';
+import { observerRouteSignals } from '../observer-route-signals.js';
 import { logger } from '../../utils/logger.js';
 import { HOOK_EXIT_CODES } from '../../shared/hook-constants.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
@@ -100,6 +101,7 @@ export const fileEditHandler: EventHandler = {
       cwd,
       // A live hook's edit happens now; the transcript watcher passes its line's time.
       eventOccurredAtEpochMs: input.eventOccurredAtEpochMs === undefined ? Date.now() : input.eventOccurredAtEpochMs,
+      ...observerRouteSignals(input),
     });
 
     logger.debug('HOOK', 'File edit observation spooled', { filePath });

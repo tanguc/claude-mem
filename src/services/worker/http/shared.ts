@@ -27,6 +27,8 @@ import { isInsideDeliverablesDir, resolveDeliverablesDir } from '../../../shared
 import { isPrivatePrompt } from '../../../shared/deliverables-transcript.js';
 import { statSync } from 'fs';
 import { DEFAULT_MAX_PAID_SENDS_PER_BATCH } from '../paid-send-budget.js';
+import { readObserverRoutesSetting, settleObserverRoute, type ObserverRouteReport } from '../observer-route.js';
+import { observerRoutesAreOff } from '../../../shared/observer-routes.js';
 import {
   isObserverQueueKey, observerQueueKeyFor, removeIfHeld,
   type ObserverInputQueue, type ObserverQueueKind, type ObserverQueuePayload,
@@ -316,6 +318,21 @@ export interface ObservationPayload {
    * transcript re-read arrives now too.
    */
   eventOccurredAtEpochMs?: number | null;
+  /** For CLAUDE_MEM_OBSERVER_ROUTES; see ObserverRouteReport. Stored with the queued input. */
+  sessionModels?: string[];
+  observerRoute?: string;
+}
+
+/**
+ * Put the session on its observer route before this event is buffered. Does
+ * nothing while routes are off and the event names none.
+ */
+function noteObserverRoute(sessionDbId: number, payload: ObserverRouteReport, project: string | undefined, deps: IngestContext): void {
+  if (!payload.observerRoute && observerRoutesAreOff(readObserverRoutesSetting())) return;
+  const session = deps.sessionManager.getSession(sessionDbId) ?? deps.sessionManager.initializeSession(sessionDbId);
+  settleObserverRoute(session, () => deps.dbManager.getSessionStore(), {
+    sessionModels: payload.sessionModels, observerRoute: payload.observerRoute, project,
+  });
 }
 
 export async function ingestObservation(payload: ObservationPayload, handoff: IngestHandoff = {}): Promise<IngestResult> {
@@ -586,6 +603,7 @@ async function ingestObservationInput(payload: ObservationPayload, handoff: Inge
   // provider however long an outage lasts.
   const queued = writeDurableInput(durable, 'observation', payload as unknown as ObserverQueuePayload, payload.enqueuedAtEpochMs, handoff.priorPaidSends);
   if (queued === 'held') return { ok: true, status: 'skipped', reason: 'held' };
+  noteObserverRoute(sessionDbId, payload, project, requireIngestContext());
   const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
@@ -645,6 +663,8 @@ export interface SummarizePayload {
   cwd?: string;
   /** When the hook saw the Stop (hook spool entries only); see ObservationPayload. */
   enqueuedAtEpochMs?: number;
+  sessionModels?: string[];
+  observerRoute?: string;
 }
 
 export async function ingestSummarize(
@@ -738,6 +758,7 @@ async function ingestSummarizeInput(
     : payload.lastAssistantMessage;
   const queued = writeDurableInput(durable, 'summarize', payload as unknown as ObserverQueuePayload, payload.enqueuedAtEpochMs, handoff.priorPaidSends);
   if (queued === 'held') return { status: 'skipped', reason: 'held' };
+  noteObserverRoute(sessionDbId, payload, requestCwd ? getProjectContext(requestCwd).primary : undefined, deps);
   const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd,
     queued ?? undefined);
   if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };

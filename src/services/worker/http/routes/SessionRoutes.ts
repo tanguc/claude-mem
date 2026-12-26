@@ -18,7 +18,9 @@ import { OpenAICompatProvider } from '../../OpenAICompatProvider.js';
 import type { CodexProvider } from '../../CodexProvider.js';
 import { claudeQuotaStandIn } from '../../../../shared/claude-fallback-readiness.js';
 import { getSelectedBreakerKey, getSelectedProvider, recordCmemFallbackIfEligible, releaseCmemGatewayProbe, selectProviderForGenerator, type SelectableProvider } from '../../provider-dispatch.js';
-import { runBreakerKey } from '../../../../shared/observer-fallbacks.js';
+import { routeChainEntry, runBreakerKey } from '../../../../shared/observer-fallbacks.js';
+import { decideObserverRoute } from '../../../../shared/observer-routes.js';
+import { readObserverRoutesSetting, runMayServeSession, selectionForRoute, settleObserverRoute, type ObserverRouteReport } from '../../observer-route.js';
 import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
@@ -55,7 +57,9 @@ import {
   isQuotaCooldownHolding,
   cooldownAppliesToCurrentAccount,
   resolveQuotaCooldownMs,
+  type QuotaProvider,
 } from '../../../../shared/quota-cooldown.js';
+import type { ActiveSession } from '../../../worker-types.js';
 import { isClassified, type ClassifiedProviderError } from '../../provider-errors.js';
 import { classifyClaudeError } from '../../ClaudeProvider.js';
 import { isSessionParkedForSlot } from '../../../../supervisor/process-registry.js';
@@ -165,7 +169,15 @@ export class SessionRoutes extends BaseRouteHandler {
 
   private formatTelegramWrapup = async (input: TelegramWrapupFormatterInput): Promise<string> => {
     const activeSession = this.sessionManager.getSession(input.sessionDbId);
-    const selection = activeSession?.currentProvider
+    // The summary of a routed session goes where its observations went, also
+    // after the session has left memory.
+    const route = activeSession
+      ? settleObserverRoute(activeSession, () => this.dbManager.getSessionStore())
+      : decideObserverRoute(readObserverRoutesSetting(), { saved: input.observerRoute, projects: [input.project] });
+    if (route.kind === 'blocked') throw new Error(`Telegram wrap-up withheld from every model: ${route.reason}`);
+    const selection = route.kind === 'route'
+      ? selectionForRoute(route.name)
+      : activeSession?.currentProvider
       ? { provider: activeSession.currentProvider, gatewayProbeClaimId: null, chainEntry: activeSession.observerChainEntry ?? null }
       : selectProviderForGenerator(activeSession?.platformSource ?? input.platformSource, activeSession?.observerModel);
     if (selection.capBlocked) throw new Error('CMEM credits are exhausted and the configured fallback is unavailable');
@@ -223,12 +235,7 @@ export class SessionRoutes extends BaseRouteHandler {
       const probed = new Set<string>();
       sessionIds = sessionIds.filter(sessionDbId => {
         const session = this.sessionManager.getSession(sessionDbId);
-        const selected = getSelectedProvider(session?.platformSource, session?.observerModel);
-        // The route's breaker: a fallback-chain endpoint (an openai-compatible
-        // route) has its own.
-        const provider = selected === 'openai-compatible'
-          ? getSelectedBreakerKey(session?.platformSource, session?.observerModel)
-          : selected;
+        const provider = this.breakerPacing(session);
         const cooldown = getQuotaCooldown(provider);
         // The quota-fallback credential serves while the primary one is held, so it paces nothing.
         if (!cooldown || !cooldownAppliesToCurrentAccount(cooldown)
@@ -246,6 +253,16 @@ export class SessionRoutes extends BaseRouteHandler {
       });
     }
     return sessionIds.length;
+  }
+
+  /** The breaker of the place dispatch would send this session's work now. */
+  private breakerPacing(session: ActiveSession | undefined): QuotaProvider {
+    if (session?.observerRoute) return runBreakerKey('openai-compatible', routeChainEntry(session.observerRoute));
+    const selected = getSelectedProvider(session?.platformSource, session?.observerModel);
+    // A fallback-chain endpoint (an openai-compatible route) has its own.
+    return selected === 'openai-compatible'
+      ? getSelectedBreakerKey(session?.platformSource, session?.observerModel)
+      : selected;
   }
 
   public ensureGeneratorRunning(sessionDbId: number, source: string): Promise<void> {
@@ -310,9 +327,19 @@ export class SessionRoutes extends BaseRouteHandler {
       return;
     }
 
+    // A session on an observer route never reaches the normal dispatch below,
+    // whose every branch can end on a normal model.
+    const route = settleObserverRoute(session, () => this.dbManager.getSessionStore());
+    if (route.kind === 'blocked') {
+      this.withholdBlockedSession(session, source, route.reason);
+      return;
+    }
+
     // The claiming variant: this path is about to SEND, so it must take the
     // single gateway re-probe rather than merely reading the clock.
-    const selection = selectProviderForGenerator(session.platformSource, session.observerModel);
+    const selection = route.kind === 'route'
+      ? selectionForRoute(route.name)
+      : selectProviderForGenerator(session.platformSource, session.observerModel);
     const selectedProvider = selection.provider;
     if (selection.capBlocked || (source === 'cmem-cap-fallback' && selectedProvider === 'openrouter')) {
       releaseCmemGatewayProbe(selection.gatewayProbeClaimId);
@@ -497,7 +524,8 @@ export class SessionRoutes extends BaseRouteHandler {
     const routedAroundCurrent = selection.chainEntry != null || session.observerChainEntry != null
       ? currentRoute !== null && isQuotaCooldownHolding(currentRoute)
       : (selection.fallbackFrom ?? null) === session.currentProvider;
-    const switchNeeded = providerChanged && !routedAroundCurrent;
+    const switchNeeded = !runMayServeSession(session, session.observerChainEntry)
+      || (providerChanged && !routedAroundCurrent);
     if (switchNeeded && !session.providerSwitchPending) {
       logger.info('SESSION', 'Provider changed, will switch at the next message boundary', {
         sessionId: sessionDbId,
@@ -507,6 +535,26 @@ export class SessionRoutes extends BaseRouteHandler {
       });
     }
     session.providerSwitchPending = switchNeeded;
+  }
+
+  /**
+   * No model may see this session's work until its route is fixed. The RAM copy
+   * goes, as it does for a spent quota, and the durable queue feeds it again; a
+   * run already going ends at its next message (SessionManager's iterator).
+   */
+  private withholdBlockedSession(session: ActiveSession, source: string, reason: string): void {
+    if (session.generatorPromise) {
+      session.providerSwitchPending = true;
+      return;
+    }
+    const discarded = this.sessionManager.discardBufferedWork(session.sessionDbId);
+    session.pendingAgentId = null;
+    session.pendingAgentType = null;
+    session.paidSendBudget = undefined;
+    session.pausedReason = 'setup_required';
+    logger.debug('SESSION', 'Skipping generator start: the session has no usable observer route', {
+      sessionId: session.sessionDbId, source, reason, discarded,
+    });
   }
 
   /**
@@ -618,6 +666,17 @@ export class SessionRoutes extends BaseRouteHandler {
         || session.abortReason === 'shutdown') {
         releaseQuotaProbe(breakerKey, quotaProbeClaimId);
         releaseCmemGatewayProbe(gatewayProbeClaimId);
+        return;
+      }
+      // An event ingested during the awaits above can have moved the session
+      // onto a route this run is not on.
+      if (!runMayServeSession(session, chainEntry)) {
+        releaseQuotaProbe(breakerKey, quotaProbeClaimId);
+        releaseCmemGatewayProbe(gatewayProbeClaimId);
+        void this.ensureGeneratorRunning(sessionDbId, 'observer-route').catch((error: unknown) => {
+          logger.error('SESSION', 'Failed to start the observer on its route', { sessionId: sessionDbId },
+            error instanceof Error ? error : new Error(String(error)));
+        });
         return;
       }
       this.applyQuotaFallbackModel(session, selectedProvider, fallbackFrom);
@@ -736,6 +795,16 @@ export class SessionRoutes extends BaseRouteHandler {
     return value === undefined ? Date.now() : null;
   }
 
+  /**
+   * CLAUDE_MEM_OBSERVER_ROUTES signals. Strict on purpose: dropping a malformed
+   * one would send the event to the normal model, while a refused event waits
+   * in the durable queue.
+   */
+  private static readonly observerRouteFields = {
+    sessionModels: z.array(z.string().max(1024)).max(64).optional(),
+    observerRoute: z.string().max(1024).optional(),
+  };
+
   private static readonly sessionInitByClaudeIdSchema = z.object({
     contentSessionId: z.string().min(1),
     project: z.string().optional(),
@@ -751,6 +820,7 @@ export class SessionRoutes extends BaseRouteHandler {
     // drops a malformed value instead of failing the prompt on safeParse:
     // validateBody would otherwise turn it into a 400 before this handler runs.
     observerModel: z.string().min(1).max(200).refine(value => value.trim().length > 0).optional().catch(undefined),
+    ...SessionRoutes.observerRouteFields,
   }).passthrough();
 
   private static readonly observationsByClaudeIdSchema = z.object({
@@ -771,6 +841,7 @@ export class SessionRoutes extends BaseRouteHandler {
     orGenerationId: z.string().optional(),
     or_session_id: z.string().optional(),
     orSessionId: z.string().optional(),
+    ...SessionRoutes.observerRouteFields,
   }).passthrough();
 
   private static readonly summarizeByClaudeIdSchema = z.object({
@@ -782,6 +853,7 @@ export class SessionRoutes extends BaseRouteHandler {
     observedBilling: z.string().min(1).max(40).optional(),
     // The checkout, from hosts that cannot check exclusions themselves.
     cwd: z.string().optional(),
+    ...SessionRoutes.observerRouteFields,
   }).passthrough();
 
   private static readonly sessionEndSchema = z.object({
@@ -828,6 +900,7 @@ export class SessionRoutes extends BaseRouteHandler {
       toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
       orGenerationId: typeof or_generation_id === 'string' ? or_generation_id : (typeof orGenerationId === 'string' ? orGenerationId : undefined),
       orSessionId: typeof or_session_id === 'string' ? or_session_id : (typeof orSessionId === 'string' ? orSessionId : undefined),
+      ...SessionRoutes.routeReportOf(req.body),
     }, { observerQueueKey: typeof req.body.observerQueueKey === 'string' ? req.body.observerQueueKey : undefined });
 
     if (!result.ok) {
@@ -854,6 +927,7 @@ export class SessionRoutes extends BaseRouteHandler {
       observedModel,
       observedBilling,
       cwd,
+      ...SessionRoutes.routeReportOf(req.body),
     }, this.ingestDeps(), { observerQueueKey: typeof req.body.observerQueueKey === 'string' ? req.body.observerQueueKey : undefined });
 
     if (outcome.status === 'unknown_session') {
@@ -874,6 +948,18 @@ export class SessionRoutes extends BaseRouteHandler {
     }, this.ingestDeps());
     res.json({ status: outcome.status });
   });
+
+  /** Only the fields that were sent, so an event without them is stored as it always was. */
+  private static routeReportOf(body: { sessionModels?: string[]; observerRoute?: string }): ObserverRouteReport {
+    return {
+      ...(body.sessionModels ? { sessionModels: body.sessionModels } : {}),
+      ...(body.observerRoute ? { observerRoute: body.observerRoute } : {}),
+    };
+  }
+
+  private settleRouteFromPrompt(session: ActiveSession, body: Record<string, unknown>, project: string): void {
+    settleObserverRoute(session, () => this.dbManager.getSessionStore(), { ...SessionRoutes.routeReportOf(body), project });
+  }
 
   /** The route's own collaborators, so the shared ingest behaves exactly as the inline handler did. */
   private ingestDeps(): IngestContext {
@@ -1088,6 +1174,7 @@ export class SessionRoutes extends BaseRouteHandler {
         // the repair case, and only when the retry actually carried one.
         if (hasObserverModel) repairedSession.observerModel = observerModel;
       }
+      if (activeSession) this.settleRouteFromPrompt(activeSession, req.body, project);
       const contextInjected = activeSession !== undefined;
       logger.debug('SESSION', 'Duplicate user prompt skipped', {
         sessionId: sessionDbId,
@@ -1149,6 +1236,7 @@ export class SessionRoutes extends BaseRouteHandler {
       // Only a prompt that carried a model changes the choice: the host's model read is best-effort (V2 gives it
       // 250 ms), so a prompt without one is a missed read, not a session that went back to the configured model.
       if (observerModel) session.observerModel = observerModel;
+      this.settleRouteFromPrompt(session, req.body, project);
 
       // The row this request saved, by id. A newest-by-timestamp lookup can
       // return a neighbouring turn saved in the same millisecond.
@@ -1201,6 +1289,7 @@ export class SessionRoutes extends BaseRouteHandler {
       if (this.sessionManager.getSession(sessionDbId)) {
         const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
         if (observerModel) session.observerModel = observerModel;
+        this.settleRouteFromPrompt(session, req.body, project);
       }
       logger.debug('HTTP', 'session-init: Skipping SDK agent init for Cursor platform', { sessionDbId, promptNumber });
     }

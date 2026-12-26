@@ -13,6 +13,7 @@ import { canCmemGatewayServe } from '../../shared/cmem-gateway.js';
 import { planUnattendedGatewayResume, unattendedGatewayResumesSpent } from './session/response-pacer.js';
 import { CAPTURE_DISABLED_ABORT_REASON, PROVIDER_SWITCH_BOUNDARY_ABORT_REASON } from './session/abort-reason.js';
 import { isSimpleTierMessage } from './session/tier-routing.js';
+import { runMayServeSession } from './observer-route.js';
 import { claudeStandInStillServes } from '../../shared/claude-fallback-readiness.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { isObserverCaptureEnabled } from '../../shared/observer-capture.js';
@@ -427,6 +428,7 @@ export class SessionManager {
       platformSource: dbSession.platform_source,
       observedModel: dbSession.observed_model ?? undefined,
       observedBilling: dbSession.observed_billing ?? undefined,
+      observerRoute: dbSession.observer_route ?? null,
       userPrompt,
       abortController: new AbortController(),
       generatorPromise: null,
@@ -1065,8 +1067,13 @@ export class SessionManager {
       // whole life, so a Bash/Edit/Write that arrives later ends it here and
       // the next generator routes it to CLAUDE_MEM_MODEL (#4963).
       const leavesSimpleTier = this.leavesSimpleTier(session, message);
-      if (session.providerSwitchPending || standInLapsed || leavesSimpleTier) {
-        logger.info('SESSION', standInLapsed
+      // The session matched an observer route while this run was on another
+      // model (or the reverse): the message goes back unread.
+      const wrongRoute = !runMayServeSession(session, session.observerChainEntry);
+      if (session.providerSwitchPending || standInLapsed || leavesSimpleTier || wrongRoute) {
+        logger.info('SESSION', wrongRoute
+          ? 'Ending generator at a message boundary: this run is not on the session\'s observer route'
+          : standInLapsed
           ? 'Primary Claude credential may serve again; ending the quota-fallback run at a message boundary'
           : leavesSimpleTier
             ? 'Ending the simple-tier run at a message boundary for a message it should not serve'
@@ -1104,6 +1111,7 @@ export class SessionManager {
   claimNextObservation(sessionDbId: number, accepts: (message: PendingMessageWithId) => boolean): PendingMessageWithId | null {
     const session = this.sessions.get(sessionDbId);
     if (!session || session.abortController.signal.aborted) return null;
+    if (!runMayServeSession(session, session.observerChainEntry)) return null;
     const message = this.buffer.claimNextMatching(sessionDbId,
       candidate => candidate.type === 'observation'
         && !this.leavesSimpleTier(session, candidate)

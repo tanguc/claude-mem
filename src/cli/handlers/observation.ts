@@ -16,6 +16,7 @@ import { resolveRuntimeContext, logServerFallback } from '../../services/hooks/r
 import { isServerClientError, type ServerRecordEventRequest } from '../../services/hooks/server-client.js';
 import { isRecursiveMemoryTool, isExplicitMemoryWrite } from '../../shared/memory-retrieval-tools.js';
 import { workStatePlatform } from '../../shared/work-state-telemetry.js';
+import { observerRouteSignals } from '../observer-route-signals.js';
 import { boundObservationDispatch, scanMediaFields } from '../../shared/media-ingress.js';
 
 // Derived from the Codex PostToolUse wire timeout of 5 s (`timeout: 5` on
@@ -45,6 +46,7 @@ function spoolObservation(input: NormalizedHookInput, platformSource: string): H
     toolUseId: input.toolUseId,
     // The hook's own clock: this tool use is happening now.
     eventOccurredAtEpochMs: Date.now(),
+    ...observerRouteSignals(input),
   });
   return { continue: true, suppressOutput: true };
 }

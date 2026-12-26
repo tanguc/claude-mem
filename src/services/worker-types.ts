@@ -1,3 +1,4 @@
+import type { ObserverRoutingState } from './worker/observer-route.js';
 import type { MediaManifest } from '../shared/media-contract.js';
 
 import type { Response } from 'express';
@@ -70,6 +71,13 @@ export interface ActiveSession {
    * provider's. Set on every admission, so a run off the chain clears it.
    */
   observerChainEntry?: string | null;
+  /**
+   * The CLAUDE_MEM_OBSERVER_ROUTES route this session matched
+   * (sdk_sessions.observer_route), else null. Kept for the rest of the
+   * session, whatever model it moves to: its history holds that content.
+   */
+  observerRoute?: string | null;
+  observerRouting?: ObserverRoutingState;
   consecutiveRestarts: number;
   /**
    * Rejected replies (neither observation/summary XML nor the

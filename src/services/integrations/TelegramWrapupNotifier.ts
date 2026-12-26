@@ -34,6 +34,8 @@ export interface TelegramWrapupFormatterInput {
   project: string;
   platformSource: string;
   summaryText: string;
+  /** The observer route the session matched: its summary goes nowhere else. */
+  observerRoute?: string;
 }
 
 export type TelegramWrapupFormatter = (input: TelegramWrapupFormatterInput) => Promise<string>;
@@ -291,6 +293,7 @@ export async function deliverSessionWrapup(
         project: session.project,
         platformSource: session.platform_source,
         summaryText: joinStoredSummaryForTelegram(summary),
+        ...(session.observer_route ? { observerRoute: session.observer_route } : {}),
       }));
       await postTelegramMessage(route.botToken, route.chatId, text, input.fetchImpl);
     } catch (error) {

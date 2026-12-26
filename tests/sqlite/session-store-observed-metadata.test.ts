@@ -47,6 +47,21 @@ describe('SessionStore observed session metadata', () => {
     store = undefined;
   });
 
+  describe('observer_route', () => {
+    it('is added to an older database once, and starts out null', () => {
+      const db = new Database(':memory:');
+      seedLegacySdkSessions(db);
+      store = new SessionStore(db);
+      store = new SessionStore(db);
+      const columns = db.query('PRAGMA table_info(sdk_sessions)').all() as Array<{ name: string }>;
+      expect(columns.filter(column => column.name === 'observer_route')).toHaveLength(1);
+
+      expect(store.getSessionById(1)?.observer_route).toBeNull();
+      store.setSessionObserverRoute(1, 'lab');
+      expect(store.getSessionById(1)?.observer_route).toBe('lab');
+    });
+  });
+
   describe('setSessionObservedMetadata', () => {
     it('stores both fields and getSessionById returns them', () => {
       store = new SessionStore(new Database(':memory:'));

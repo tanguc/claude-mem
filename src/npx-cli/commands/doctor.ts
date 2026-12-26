@@ -61,6 +61,7 @@ import {
   parseObserverFallbacks,
   resolveObserverFallbackKey,
 } from '../../shared/observer-fallbacks.js';
+import { parseObserverRoutes } from '../../shared/observer-routes.js';
 import { SNAPSHOT_FILE_PATTERN } from '../../services/backup/snapshot-files.js';
 import { checkWindowsGitBash } from '../utils/windows-git-bash-preflight.js';
 import {
@@ -989,6 +990,26 @@ export interface OpenAICompatCheckStatus {
 }
 
 /**
+ * CLAUDE_MEM_OBSERVER_ROUTES: a route that cannot serve holds its sessions'
+ * work back, so it warns with the reason; never a key, never a base URL.
+ */
+export function observerRoutesCheck(raw: unknown, env: NodeJS.ProcessEnv = process.env): CheckResult | null {
+  const routes = parseObserverRoutes(raw);
+  if (routes.length === 0) return null;
+  const broken = routes.filter(route => route.error !== null);
+  const keyless = routes.flatMap(route => route.endpoints
+    .filter(entry => entry.key.source !== 'none' && !resolveObserverFallbackKey(entry, env).ok)
+    .map(entry => `route "${route.name}" endpoint "${entry.name}" has no readable key`));
+  const detail = [
+    ...broken.map(route => `${route.error} (matching sessions wait in the queue)`),
+    ...keyless,
+    ...routes.filter(route => route.error === null)
+      .map(route => `${route.name}: ${route.endpoints.map(entry => `${entry.name} (${entry.model})`).join(', ')}`),
+  ].join('; ');
+  return { name: 'Observer routes', status: broken.length + keyless.length > 0 ? 'warn' : 'ok', detail, required: false };
+}
+
+/**
  * CLAUDE_MEM_OBSERVER_FALLBACKS: whether it parses (a malformed chain is
  * ignored as a whole, so it warns), each entry with where its key comes from
  * (never the key, never the base URL), and, when the worker answered, the hop
@@ -1462,6 +1483,8 @@ export async function runDoctorCommand(): Promise<void> {
 
   const fallbacksCheck = observerFallbackChainCheck(doctorSettings.CLAUDE_MEM_OBSERVER_FALLBACKS, workerObserverChain);
   if (fallbacksCheck) checks.push(fallbacksCheck);
+  const routesCheck = observerRoutesCheck(doctorSettings.CLAUDE_MEM_OBSERVER_ROUTES);
+  if (routesCheck) checks.push(routesCheck);
 
   // 5c. Claude Code version: the exec-form hooks need `args` support.
   checks.push(claudeCodeVersionCheck(detectedClaudeCode));

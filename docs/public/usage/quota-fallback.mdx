@@ -70,6 +70,35 @@ Choose **Codex (uses your ChatGPT subscription)** as the quota fallback to run t
 - **Where to look:** the worker log names the entry that is serving and why the ones above it were skipped, once per change (`Observer fallback chain: "vllm" is serving openai-compatible's work. Skipped: openai-compatible (held: seven_day), nanogpt (held: auth)`). The same is recorded in `observer-health.json` (`observerChain`) and shown by `claude-mem doctor`. Keys are never logged.
 - The setting is file-only (it can hold keys): the viewer neither shows nor saves it.
 
+## Observer routes
+
+`CLAUDE_MEM_OBSERVER_ROUTES` keeps some sessions away from the selected provider altogether. A route is decided before anything is sent, so the selected provider never reads those sessions:
+
+```json
+{
+  "CLAUDE_MEM_OBSERVER_ROUTES": [
+    {
+      "name": "lab",
+      "session_models": ["lab/*", "*sandbox*"],
+      "projects": ["*prototype*"],
+      "endpoints": [
+        { "name": "local", "base_url": "http://127.0.0.1:11434/v1", "model": "example-model" },
+        { "name": "hosted", "base_url": "https://llm.example.com/v1", "model": "example-large", "api_key_file": "~/.config/example/key" }
+      ]
+    }
+  ]
+}
+```
+
+- Routes are checked in order and the first match wins. A session matches when one of its models fits a `session_models` glob **or** its project fits a `projects` glob. Case and a trailing `[1m]` are ignored. A project can be stored as `owner/repo`, so `*name*` is the safer glob.
+- `CLAUDE_MEM_OBSERVER_ROUTE=lab` in a session's environment puts that session on the route `lab`, ahead of every glob. A name no route has is an error in the worker log, and that session's work waits.
+- `endpoints` takes the same entries as the [fallback chain](#fallback-chain), without built-in providers. They are tried in order, each once. An empty reply counts as a failure.
+- When they all fail, the work stays queued and is tried again later. It never goes to the selected provider, the quota fallback, the fallback chain or the refusal fallbacks.
+- A session that matched stays on its route, also after a model change or a worker restart. Removing the route from the setting leaves that session's work waiting.
+- A route that is malformed holds back the sessions it matches. If its globs cannot be read, or the setting is not valid JSON, it holds back every session no earlier route took. `npx claude-mem doctor` shows the reason.
+
+Routes choose who writes the memory. What is written lands in the same database as everything else, so session-start context, search and My Work can show it to other sessions and models.
+
 ## What switches, and what does not
 
 - **Switches:** a spent allowance (a 30-minute cooldown); rate limits and "over capacity" refusals that are still refused after the provider's own retries; outages (5xx, network errors, timeouts) that outlast the retries; and a provider that answers the same batch twice without usable output, which hands that batch to the fallback instead of dropping it (each a 90-second cooldown). Work moves back as soon as the cooldown ends and the original provider answers its probe.

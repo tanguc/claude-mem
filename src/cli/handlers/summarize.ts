@@ -4,6 +4,7 @@
 // caught by hookCommand, logged, and answered with a no-op (never exit 2).
 import type { EventHandler, NormalizedHookInput, HookResult } from '../types.js';
 import { spoolHookEvent } from '../spool-hook-event.js';
+import { observerRouteSignals } from '../observer-route-signals.js';
 import { logger } from '../../utils/logger.js';
 import { extractLastAssistantTurn, extractLastAssistantModel } from '../../shared/transcript-parser.js';
 import { detectObservedBilling } from '../../shared/observed-billing.js';
@@ -264,6 +265,7 @@ export const summarizeHandler: EventHandler = {
       lastAssistantMessage,
       observedModel,
       observedBilling,
+      ...observerRouteSignals(input),
     });
 
     logger.debug('HOOK', 'Summary request spooled, exiting hook');

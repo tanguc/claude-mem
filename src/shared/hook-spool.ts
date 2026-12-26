@@ -38,7 +38,15 @@ export type HookSpoolKind = typeof HOOK_SPOOL_KINDS[number];
 /** Inference kinds are legacy read/wire shapes, not writable spool kinds. */
 export type DurableHookSpoolKind = Exclude<HookSpoolKind, 'observation' | 'file_edit' | 'summarize'>;
 
-export interface SpooledObservationPayload {
+/** What a hook reports for CLAUDE_MEM_OBSERVER_ROUTES (src/cli/observer-route-signals.ts); absent while routes are off. */
+export interface SpooledRouteSignals {
+  /** Every model id the session is known to have used lately. */
+  sessionModels?: string[];
+  /** CLAUDE_MEM_OBSERVER_ROUTE of the session. */
+  observerRoute?: string;
+}
+
+export interface SpooledObservationPayload extends SpooledRouteSignals {
   contentSessionId: string;
   platformSource: string;
   /** Preserve missing host attribution separately from the legacy DB default. */
@@ -56,7 +64,7 @@ export interface SpooledObservationPayload {
   eventOccurredAtEpochMs?: number | null;
 }
 
-export interface SpooledSummarizePayload {
+export interface SpooledSummarizePayload extends SpooledRouteSignals {
   contentSessionId: string;
   platformSource: string;
   lastAssistantMessage: string;

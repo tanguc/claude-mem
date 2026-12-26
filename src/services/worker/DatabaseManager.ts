@@ -241,6 +241,7 @@ export class DatabaseManager {
     status: string;
     observed_model: string | null;
     observed_billing: string | null;
+    observer_route: string | null;
   } {
     const session = this.getSessionStore().getSessionById(sessionDbId);
     if (!session) {

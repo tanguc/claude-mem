@@ -264,6 +264,7 @@ The two My Work API limits are read at the start of each refresh and apply whene
 | `CLAUDE_MEM_QUOTA_FALLBACK_MODEL` | — | Claude model for a Claude fallback run. Empty = `CLAUDE_MEM_MODEL` and tier routing. Ignored for other fallbacks |
 | `CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD` | — | The Claude credential to run on while the primary one is held for quota: `subscription` (the Claude Code login, for a spent `ANTHROPIC_API_KEY`) or `api-key` (`ANTHROPIC_FALLBACK_API_KEY`, for a spent or guard-paused login). Tried before `CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER`. Empty = off. See [Quota Fallback](usage/quota-fallback#claude-credential-fallback) |
 | `CLAUDE_MEM_OBSERVER_FALLBACKS` | — | An ordered list of fallbacks tried after the selected provider, each an OpenAI-compatible endpoint (`name`, `base_url`, `model`, optional `api_key` / `api_key_env` / `api_key_file`) or a built-in (`name`, `provider`: `claude`, `gemini`, `codex`, `openrouter`), each with its own cooldown. Set and valid, it replaces `CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER`; malformed, it is ignored with a warning. File-only. Empty = off. See [Quota Fallback](usage/quota-fallback#fallback-chain) |
+| `CLAUDE_MEM_OBSERVER_ROUTES` | — | Sessions whose observations and summaries go to endpoints of their own and never to the selected provider or any fallback, matched by session model or project. File-only. Empty = off. See [Quota Fallback](usage/quota-fallback#observer-routes) |
 
 See [Quota Fallback](usage/quota-fallback) for how the fallback starts and ends.
 

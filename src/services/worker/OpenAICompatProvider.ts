@@ -42,8 +42,12 @@ import {
   parseObserverRefusalFallbacks,
   REFUSAL_POOL_PREFIX,
   resolveObserverFallbackKey,
+  routeChainEntry,
+  routeOfChainEntry,
   type ObserverFallbackEndpoint,
 } from '../../shared/observer-fallbacks.js';
+import { OBSERVER_ROUTES_SETTING } from '../../shared/observer-routes.js';
+import { findServingRoute } from './observer-route.js';
 import { logger } from '../../utils/logger.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
 import { buildObservationPrompt, renderObservationPrompt, type ObservationPromptParts } from '../../sdk/prompts.js';
@@ -53,7 +57,7 @@ import { sameObservationContext } from './codex-observation-batch.js';
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { randomUUID } from 'crypto';
-import { ClassifiedProviderError, isClassified, rateLimitUntilNextKey } from './provider-errors.js';
+import { ClassifiedProviderError, isClassified, PAID_SEND_BUDGET_EXHAUSTED_CODE, paidSendOutcomeOf, rateLimitUntilNextKey } from './provider-errors.js';
 import {
   claimReasoningBudgetRetry,
   combineBilledChatUsage,
@@ -175,6 +179,21 @@ export interface OpenAICompatConfig {
   poolId?: KeyPoolId;
   /** A chain endpoint sends its own model on every request (OpenAICompatibleProvider). */
   pinModel?: boolean;
+  /** One send and no resend: a route moves to its next endpoint instead. */
+  singleAttempt?: boolean;
+  /**
+   * Set for a session on a CLAUDE_MEM_OBSERVER_ROUTES route: query() sends to
+   * these endpoints and nowhere else. The endpoint fields above then describe
+   * the first one, for the size budgets and the log.
+   */
+  observerRoute?: {
+    name: string;
+    endpoints: ObserverFallbackEndpoint[];
+    /** For the log line of an answered batch. */
+    sessionDbId?: number;
+    /** Aborted when the session stops, so a pass ends before its next endpoint. */
+    stopped?: AbortSignal;
+  };
 }
 
 /** The opt-ins that take a model id from the host instead of from claude-mem's own settings. */
@@ -801,6 +820,69 @@ function endpointEntryConfig(
   };
 }
 
+/** Every endpoint of a session's route failed in one pass. */
+export const OBSERVER_ROUTE_FAILED_CODE = 'observer_route_failed';
+
+/**
+ * The config of a run on a CLAUDE_MEM_OBSERVER_ROUTES route, re-read from
+ * settings on every call. A route that is gone or broken by now is a transient
+ * error, which keeps the work and resumes it, never another endpoint.
+ */
+function resolveObserverRouteConfig(name: string, session?: ActiveSession): OpenAICompatConfig {
+  const route = findServingRoute(name);
+  if (!route) {
+    throw new ClassifiedProviderError(`Observer route "${name}" cannot serve; check ${OBSERVER_ROUTES_SETTING}`, {
+      kind: 'transient',
+      code: 'observer_route_unavailable',
+      paidSendOutcome: 'refused_before_work',
+      cause: null,
+    });
+  }
+  const first = route.endpoints[0];
+  return {
+    apiKey: '',
+    apiKeys: [],
+    // Each endpoint's key is read when that endpoint is tried.
+    requiresApiKey: false,
+    model: first.model,
+    apiUrl: resolveOpenRouterChatCompletionsUrl(first.baseUrl),
+    preset: { ...resolveOpenAICompatPreset('custom'), label: `Observer route "${name}"` },
+    poolId: `${CHAIN_BREAKER_PREFIX}${routeChainEntry(name)}`,
+    pinModel: true,
+    observerRoute: {
+      name,
+      endpoints: route.endpoints,
+      ...(session ? { sessionDbId: session.sessionDbId, stopped: session.abortController.signal } : {}),
+    },
+  };
+}
+
+/** What a pass in which every endpoint failed counts as, most hopeful first. */
+const ROUTE_FAILURE_KINDS = ['transient', 'rate_limit', 'context_overflow', 'quota_exhausted', 'auth_invalid'] as const;
+
+/**
+ * One error for a pass in which every endpoint failed. Never an unrecoverable
+ * kind or an output failure: those settle the batch, and a routed batch stays
+ * queued. The message names endpoints and kinds only, since a provider's own
+ * words can quote the request.
+ */
+function observerRouteFailure(route: string, failures: Array<{ endpoint: string; error: unknown }>, paid: boolean): ClassifiedProviderError {
+  const kinds = failures.map(({ error }) => (isClassified(error) ? error.kind : 'transient'));
+  const kind = ROUTE_FAILURE_KINDS.find(candidate => kinds.includes(candidate)) ?? 'transient';
+  const waits = failures.flatMap(({ error }) =>
+    isClassified(error) && error.kind === 'rate_limit' && error.retryAfterMs !== undefined ? [error.retryAfterMs] : []);
+  return new ClassifiedProviderError(
+    `Every endpoint of observer route "${route}" failed (${failures.map(({ endpoint }, index) => `${endpoint}: ${kinds[index]}`).join(', ')})`,
+    {
+      kind,
+      code: OBSERVER_ROUTE_FAILED_CODE,
+      paidSendOutcome: paid ? 'ambiguous' : 'refused_before_work',
+      cause: null,
+      ...(kind === 'rate_limit' && waits.length > 0 ? { retryAfterMs: Math.min(...waits) } : {}),
+    },
+  );
+}
+
 function errorText(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const cause = error.cause instanceof Error ? error.cause.message : '';
@@ -847,6 +929,8 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
    * api-agent resolve without host options and keep the pinned config.
    */
   protected override configForSession(session: ActiveSession, host?: OpenAICompatHostOptions): OpenAICompatConfig {
+    const route = routeOfChainEntry(session.observerChainEntry);
+    if (route !== null) return resolveObserverRouteConfig(route, session);
     // A fallback-chain run goes to its entry's endpoint, every turn of it.
     if (session.observerChainEntry) return resolveObserverChainEndpointConfig(session.observerChainEntry);
     const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
@@ -871,6 +955,8 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
   }
 
   protected override wrapupConfig(chainEntry: string | null): OpenAICompatConfig {
+    const route = routeOfChainEntry(chainEntry);
+    if (route !== null) return resolveObserverRouteConfig(route);
     return chainEntry ? resolveObserverChainEndpointConfig(chainEntry) : this.getConfig();
   }
 
@@ -970,6 +1056,9 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     paidSendBudget?: PaidSendBudget,
     label?: ObserverRequestLabel,
   ): Promise<ProviderQueryResult> {
+    if (config.observerRoute) {
+      return this.queryObserverRoute(history, config, config.observerRoute, signal, perAttemptTimeoutMs, paidSendBudget, label);
+    }
     if (!config.apiUrl || !config.model) {
       throw this.missingApiKeyError();
     }
@@ -989,6 +1078,70 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       }
       throw error;
     }
+  }
+
+  /**
+   * Send a routed session's request to its route's endpoints in turn, once
+   * each, and return the first reply with text in it. An empty reply counts as
+   * a failure: it is how some models decline. When none answers the error keeps
+   * the work queued, and neither the refusal fallbacks nor any other provider
+   * is tried. One pass over the route counts as one paid send.
+   */
+  private async queryObserverRoute(
+    history: ConversationMessage[],
+    config: OpenAICompatConfig,
+    route: NonNullable<OpenAICompatConfig['observerRoute']>,
+    signal: AbortSignal | undefined,
+    perAttemptTimeoutMs: number | undefined,
+    paidSendBudget: PaidSendBudget | undefined,
+    label: ObserverRequestLabel | undefined,
+  ): Promise<ProviderQueryResult> {
+    const about = { route: route.name, kind: label?.kind, sessionId: route.sessionDbId };
+    if (paidSendBudget && !paidSendBudget.hasRemainingPaidSend()) {
+      throw new ClassifiedProviderError(
+        `Observer route "${route.name}" not sent: this batch already made ${paidSendBudget.spentPaidSends} paid sends`,
+        { kind: 'transient', code: PAID_SEND_BUDGET_EXHAUSTED_CODE, paidSendOutcome: 'rejected', cause: null },
+      );
+    }
+    const failures: Array<{ endpoint: string; error: unknown }> = [];
+    let paid = false;
+    for (const entry of route.endpoints) {
+      if (signal?.aborted) throw new Error('Aborted');
+      if (failures.length > 0 && route.stopped?.aborted) break;
+      try {
+        const endpoint: OpenAICompatConfig = {
+          ...endpointEntryConfig(
+            entry, `Observer route "${route.name}" endpoint "${entry.name}"`,
+            `${CHAIN_BREAKER_PREFIX}${routeChainEntry(route.name)}/${entry.name}`, OBSERVER_ROUTES_SETTING,
+          ),
+          singleAttempt: true,
+        };
+        const result = await withKeyPool(
+          { poolId: endpoint.poolId!, keys: resolvePoolKeys(endpoint), label: endpoint.preset.label, rateLimitUntilNextKey },
+          ({ key, poolSize }) => this.queryChatCompletions(history, key, poolSize, endpoint, signal, perAttemptTimeoutMs, undefined, label),
+        );
+        paid = true;
+        if (result.content.trim()) {
+          paidSendBudget?.recordPaidSend();
+          logger.info('SDK', 'Observer route answered', { ...about, endpoint: entry.name, model: result.servedModel ?? entry.model });
+          return { ...result, servedModel: result.servedModel ?? entry.model };
+        }
+        failures.push({ endpoint: entry.name, error: null });
+        logger.warn('SDK', 'Observer route endpoint answered empty', { ...about, endpoint: entry.name, model: entry.model });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const outcome = paidSendOutcomeOf(error);
+        if (outcome === 'ambiguous' || outcome === 'output_failure') paid = true;
+        failures.push({ endpoint: entry.name, error });
+        logger.warn('SDK', 'Observer route endpoint failed', {
+          ...about, endpoint: entry.name, model: entry.model,
+          failure: isClassified(error) ? error.kind : 'unclassified',
+          ...(isClassified(error) && error.code ? { code: error.code } : {}),
+        });
+      }
+    }
+    if (paid) paidSendBudget?.recordPaidSend();
+    throw observerRouteFailure(route.name, failures, paid);
   }
 
   /**
@@ -1177,7 +1330,7 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
       // A streamed request is bounded by its idle timeout and absolute cap, and
       // may be resent once if it fails before any output.
       ...(streamed ? { attemptDeadlineOwnedByCaller: true, retryBeforeOutput: true } : {}),
-      ...(signal ? { maxRetries: 0 } : {}),
+      ...(signal || config.singleAttempt ? { maxRetries: 0 } : {}),
       ...retryPolicyFor(poolSize, hasNextChainHop(settings[OBSERVER_FALLBACKS_SETTING] as unknown, config.poolId)),
     });
 

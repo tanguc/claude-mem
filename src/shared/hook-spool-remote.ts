@@ -12,6 +12,8 @@ const commonPayload = z.object({
   contentSessionId: z.string().min(1).max(512),
   platformSource: z.string().min(1).max(128),
   cwd: z.string().max(32768).optional(),
+  sessionModels: z.array(z.string().max(1024)).max(64).optional(),
+  observerRoute: z.string().max(1024).optional(),
 }).passthrough();
 const observationPayload = commonPayload.extend({
   toolName: z.string().min(1).max(512),

@@ -11,6 +11,7 @@ import {
   type WorkerFallbackOptions,
 } from '../../shared/worker-utils.js';
 import { getProjectContext } from '../../utils/project-name.js';
+import { observerRouteSignals } from '../observer-route-signals.js';
 import { logger } from '../../utils/logger.js';
 import { HOOK_EXIT_CODES, HOOK_TIMEOUTS } from '../../shared/hook-constants.js';
 import { shouldTrackProject as defaultShouldTrackProject } from '../../shared/should-track-project.js';
@@ -318,6 +319,7 @@ const sessionInit = {
         // the session's checkout even if it never reports an observation.
         cwd,
         projectKeySource: projectContext.keySource,
+        ...observerRouteSignals(input, { settings, env: dependencies.readHookEnvironment() }),
       },
       workerSessionInitOptions(platformSource, initTimeoutMs),
     );

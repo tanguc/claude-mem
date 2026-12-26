@@ -46,6 +46,7 @@ import {
   windowAwareConversationMaxChars,
 } from '../../shared/observer-recycle.js';
 import { resolveContextWindowTokens, observationFieldMaxChars, resolveObserverMaxOutputTokens } from './context-window.js';
+import { runMayServeSession } from './observer-route.js';
 import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts } from './session/recycle-conversation.js';
 import { MAX_CONSECUTIVE_SDK_STREAM_EXITS, RESPONSE_STALL_MS, ObserverResponsePacer } from './session/response-pacer.js';
 import { recordObserverFailure } from '../../shared/observer-health.js';
@@ -1336,8 +1337,10 @@ export class ClaudeProvider {
     openObserverGeneration(session, initPrompt);
 
     // By default the init prompt is not a turn of its own: it goes out in the
-    // same message as the first observation or summary prompt.
-    const observeBarePrompt = observesBarePrompts();
+    // same message as the first observation or summary prompt. Nor when it put
+    // the session on an observer route while this run started: the iterator
+    // then ends the run before anything is sent.
+    const observeBarePrompt = observesBarePrompts() && runMayServeSession(session, session.observerChainEntry);
     let pendingInitPrompt: string | null = observeBarePrompt ? null : initPrompt;
     const withPendingInitPrompt = (prompt: string): string => {
       if (pendingInitPrompt === null) return prompt;

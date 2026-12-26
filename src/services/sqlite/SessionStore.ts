@@ -210,6 +210,7 @@ interface SdkSessionDetailRow {
   status: string;
   observed_model: string | null;
   observed_billing: string | null;
+  observer_route: string | null;
 }
 
 export interface SessionCatalogRow {
@@ -359,6 +360,21 @@ export class SessionStore {
     this.ensureObservationFileIndex();
     ensureMediaSchema(this.db);
     this.ensureLlmCallsTable();
+    this.ensureSessionObserverRouteColumn();
+  }
+
+  /**
+   * The CLAUDE_MEM_OBSERVER_ROUTES route a session matched. Nullable and local
+   * only. No schema version of its own, like ensureNativePromptIdentity: an
+   * older build ignores the column, so it can still open this database.
+   */
+  private ensureSessionObserverRouteColumn(): void {
+    this.db.transaction(() => {
+      const columns = this.db.query('PRAGMA table_info(sdk_sessions)').all() as TableColumnInfo[];
+      if (!columns.some(column => column.name === 'observer_route')) {
+        this.db.run('ALTER TABLE sdk_sessions ADD COLUMN observer_route TEXT');
+      }
+    }).immediate();
   }
 
   // v76, llm_calls: the LLM call ledger (sqlite/llm-calls.ts). A new table
@@ -3685,7 +3701,7 @@ export class SessionStore {
       SELECT id, content_session_id, memory_session_id, project,
              COALESCE(platform_source, '${DEFAULT_PLATFORM_SOURCE}') as platform_source,
              user_prompt, custom_title, status,
-             observed_model, observed_billing
+             observed_model, observed_billing, observer_route
       FROM sdk_sessions
       WHERE id = ?
       LIMIT 1
@@ -3832,6 +3848,10 @@ export class SessionStore {
           observed_billing = COALESCE(?, observed_billing)
       WHERE id = ?
     `).run(observedModel || null, observedBilling || null, sessionDbId);
+  }
+
+  setSessionObserverRoute(sessionDbId: number, route: string): void {
+    this.db.prepare('UPDATE sdk_sessions SET observer_route = ? WHERE id = ?').run(route, sessionDbId);
   }
 
   getSdkSessionsBySessionIds(memorySessionIds: string[], promptIds: number[] = []): {

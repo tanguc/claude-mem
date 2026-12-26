@@ -29,6 +29,7 @@ import {
   windowAwareConversationMaxChars,
 } from '../../shared/observer-recycle.js';
 import { resolveContextWindowTokens, observationFieldMaxChars, resolveObserverMaxOutputTokens } from './context-window.js';
+import { runMayServeSession } from './observer-route.js';
 import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts } from './session/recycle-conversation.js';
 import { optimizeObservationFields, buildFieldCompressionPrompt, type CompressedField } from './field-optimizer.js';
 import { resolveFieldCondenseEnabled, resolveFieldOptimizeTimeoutMs } from './retry.js';
@@ -475,8 +476,10 @@ export abstract class OpenAICompatibleProvider<TConfig extends {
 
     // By default the init prompt is not a request of its own: it stays the
     // generation's opening user turn, and the first observation or summary
-    // request carries it (consecutive user turns merge on the wire).
-    if (observesBarePrompts()) {
+    // request carries it (consecutive user turns merge on the wire). So does a
+    // prompt that put the session on an observer route while this run started:
+    // the iterator then ends the run before anything is sent.
+    if (observesBarePrompts() && runMayServeSession(session, session.observerChainEntry)) {
       if (await this.stopIfCaptureDisabled(session)) return;
       try {
         session.lastPromptSentAt = Date.now();

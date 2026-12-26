@@ -59,6 +59,7 @@ import { isCodexSelected } from './CodexProvider.js';
 import { isClassified, type ClassifiedProviderError } from './provider-errors.js';
 import { canClaudeServeAsFallback, claudeQuotaStandIn } from '../../shared/claude-fallback-readiness.js';
 import {
+  isRouteBreakerKey,
   OBSERVER_FALLBACKS_SETTING,
   observerFallbackBreakerKey,
   parseObserverFallbacks,
@@ -232,6 +233,8 @@ export function routeAroundUnservableProvider(
   /** The run's session, so the fallback chain is walked from that session's primary. */
   route?: RouteContext,
 ): QuotaProvider | null {
+  // An observer route's work goes to no other provider, however long it is down.
+  if (isRouteBreakerKey(provider)) return null;
   const chain = readObserverFallbacks();
   if (chain !== null) {
     const primary = primaryFor(route?.platformSource, route?.sessionModel);
@@ -266,6 +269,7 @@ export function quotaFallbackTarget(
   nowMs: number = Date.now(),
   sessionModel?: string,
 ): QuotaFallbackProvider | null {
+  if (isRouteBreakerKey(primary)) return null;
   const chain = readObserverFallbacks();
   if (chain !== null) {
     // Read without a session: a provider's route starts from that provider, a
@@ -699,6 +703,7 @@ function routedFor(primary: SelectableProvider, platformSource?: string, session
  * take them.
  */
 export function quotaServingProvider(held: QuotaProvider, nowMs: number = Date.now()): QuotaProvider | null {
+  if (isRouteBreakerKey(held)) return null;
   // The primary Claude credential is held, but runs go on the other one meanwhile.
   if (held === 'claude' && claudeQuotaStandIn()) return 'claude';
   if (readObserverFallbacks() !== null) {

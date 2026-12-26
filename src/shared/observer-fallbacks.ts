@@ -33,7 +33,7 @@ export const OBSERVER_FALLBACKS_SETTING = 'CLAUDE_MEM_OBSERVER_FALLBACKS';
 export const OBSERVER_FALLBACK_BUILTINS = ['claude', 'gemini', 'codex', 'openrouter'] as const;
 export type ObserverFallbackBuiltin = typeof OBSERVER_FALLBACK_BUILTINS[number];
 
-const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+export const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 /** Where an endpoint entry's key comes from. Never the value itself except for 'inline'. */
 export type ObserverFallbackKeySource =
@@ -66,9 +66,7 @@ const ENDPOINT_FIELDS = new Set(['name', 'base_url', 'model', 'api_key', 'api_ke
 const BUILTIN_FIELDS = new Set(['name', 'provider']);
 const KEY_FIELDS = ['api_key', 'api_key_env', 'api_key_file'] as const;
 
-function invalid(error: string): ObserverFallbacksParse {
-  return { ok: false, error: `${OBSERVER_FALLBACKS_SETTING} ${error}; the whole chain is ignored` };
-}
+const CHAIN_IGNORED = 'the whole chain is ignored';
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -85,6 +83,12 @@ function isHttpUrl(value: string): boolean {
  * request, which reads as a broken endpoint rather than a broken setting.
  */
 export function parseObserverFallbacks(raw: unknown): ObserverFallbacksParse {
+  return parseEntries(raw, OBSERVER_FALLBACKS_SETTING, CHAIN_IGNORED);
+}
+
+/** `subject` opens every error (what is malformed) and `consequence` closes it (what that means). */
+function parseEntries(raw: unknown, subject: string, consequence: string): ObserverFallbacksParse {
+  const invalid = (error: string): ObserverFallbacksParse => ({ ok: false, error: `${subject} ${error}; ${consequence}` });
   if (raw === undefined || raw === null) return { ok: true, entries: [] };
   let parsed: unknown = raw;
   if (typeof raw === 'string') {
@@ -229,16 +233,21 @@ export const OBSERVER_REFUSAL_FALLBACKS_SETTING = 'CLAUDE_MEM_OBSERVER_REFUSAL_F
 /** Key-pool id prefix of a refusal hop, so the call ledger names it `refusal-<name>`. */
 export const REFUSAL_POOL_PREFIX = `${CHAIN_BREAKER_PREFIX}refusal-`;
 
-export function parseObserverRefusalFallbacks(
-  raw: unknown,
-): { ok: true; entries: ObserverFallbackEndpoint[] } | { ok: false; error: string } {
-  const parsed = parseObserverFallbacks(raw);
-  if (!parsed.ok) {
-    return { ok: false, error: parsed.error.replace(OBSERVER_FALLBACKS_SETTING, OBSERVER_REFUSAL_FALLBACKS_SETTING) };
-  }
+export function parseObserverRefusalFallbacks(raw: unknown): ObserverEndpointsParse {
+  return parseEndpointEntries(raw, OBSERVER_REFUSAL_FALLBACKS_SETTING, CHAIN_IGNORED);
+}
+
+export type ObserverEndpointsParse =
+  | { ok: true; entries: ObserverFallbackEndpoint[] }
+  | { ok: false; error: string };
+
+/** The same entries, for a list that only takes endpoints (refusal fallbacks, observer-routes.ts). */
+export function parseEndpointEntries(raw: unknown, subject: string, consequence: string): ObserverEndpointsParse {
+  const parsed = parseEntries(raw, subject, consequence);
+  if (!parsed.ok) return parsed;
   const builtin = parsed.entries.find(entry => entry.kind === 'builtin');
   if (builtin) {
-    return { ok: false, error: `${OBSERVER_REFUSAL_FALLBACKS_SETTING} entry "${builtin.name}" names a built-in provider; only endpoint entries are allowed; the whole chain is ignored` };
+    return { ok: false, error: `${subject} entry "${builtin.name}" names a built-in provider; only endpoint entries are allowed; ${consequence}` };
   }
   return { ok: true, entries: parsed.entries as ObserverFallbackEndpoint[] };
 }
@@ -280,6 +289,26 @@ export function observerFallbackBreakerKey(entry: ObserverFallbackEntry): QuotaP
  */
 export function runBreakerKey(provider: QuotaProvider, chainEntry: string | null | undefined): QuotaProvider {
   return chainEntry ? `${CHAIN_BREAKER_PREFIX}${chainEntry}` : provider;
+}
+
+/**
+ * Chain-entry name of a run on an observer route (observer-routes.ts), so its
+ * breaker key is `chain:route/<route>`. A chain entry's own name has no "/".
+ */
+export const ROUTE_ENTRY_PREFIX = 'route/';
+
+export function routeChainEntry(route: string): string {
+  return `${ROUTE_ENTRY_PREFIX}${route}`;
+}
+
+/** The route a run's chain entry names, or null for a run on no route. */
+export function routeOfChainEntry(chainEntry: string | null | undefined): string | null {
+  return chainEntry?.startsWith(ROUTE_ENTRY_PREFIX) ? chainEntry.slice(ROUTE_ENTRY_PREFIX.length) : null;
+}
+
+/** Whether a breaker key belongs to a route: its work goes nowhere else, and it holds back no other session. */
+export function isRouteBreakerKey(key: string): boolean {
+  return key.startsWith(`${CHAIN_BREAKER_PREFIX}${ROUTE_ENTRY_PREFIX}`);
 }
 
 /** The entry name of a chain endpoint's breaker key, else null. */
