@@ -1163,6 +1163,10 @@ var init_SettingsDefaultsManager = __esm({
         // with one warning. File/env only (it can hold keys). '' = off.
         CLAUDE_MEM_OBSERVER_FALLBACKS: "",
         CLAUDE_MEM_OBSERVER_REFUSAL_FALLBACKS: "",
+        // Sessions that only ever go to their own endpoints, matched by session
+        // model or project glob, or by CLAUDE_MEM_OBSERVER_ROUTE=<name> in the
+        // session's environment. File/env only (it can hold keys).
+        CLAUDE_MEM_OBSERVER_ROUTES: "",
         CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: "0.95",
         // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: "0.93",
