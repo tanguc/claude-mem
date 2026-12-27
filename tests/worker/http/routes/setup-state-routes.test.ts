@@ -282,7 +282,7 @@ describe('setup state endpoints', () => {
   });
 
   it('answers at once while a manual refresh runs, without waiting for it to end', async () => {
-    const worker = { busy: false, start() {}, close() {}, status: () => null, runNow() { worker.busy = true; return new Promise(() => {}); } };
+    const worker = { busy: false, start() {}, close() {}, status: () => null, runNow({ onStarted }: { onStarted?: () => void }) { onStarted?.(); return new Promise(() => {}); } };
     await start(worker);
     const response = await post('/api/work-view/refresh', {});
     expect(response.status).toBe(202);

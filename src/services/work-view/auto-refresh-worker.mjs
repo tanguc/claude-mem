@@ -60,11 +60,13 @@ export class AutoRefreshWorker {
    *   rows replay in its order; required
    * @param {(() => Promise<object | null>) | null} [options.labelWorkState] Jev labels for open work-state items
    *   (work-state-labels.mjs labelOpenWorkState); null when the install has no Jev. Runs on every check while refresh is on.
+   * @param {((context: {now: number, localDeviceId: string}) => Promise<object>) | null} [options.readNeeds] refreshNeeds()
+   *   on another thread (RefreshReader.ts); null reads through openDatabase in place
    */
-  constructor({ dir, openDatabase, runJob, enabled = () => true, setupRunning = () => false, checkMs = TEN_MINUTES_MS, now = Date.now, log = () => {}, localDeviceId, labelWorkState = null }) {
+  constructor({ dir, openDatabase, runJob, enabled = () => true, setupRunning = () => false, checkMs = TEN_MINUTES_MS, now = Date.now, log = () => {}, localDeviceId, labelWorkState = null, readNeeds = null }) {
     if (typeof localDeviceId !== 'function') throw new TypeError('AutoRefreshWorker needs localDeviceId, the worker\'s sync device id.');
-    Object.assign(this, { dir, openDatabase, runJob, enabled, setupRunning, checkMs, now, log, localDeviceId, labelWorkState });
-    this.timer = null; this.closed = false; this.busy = false; this.repairPending = false; this.labeling = null;
+    Object.assign(this, { dir, openDatabase, runJob, enabled, setupRunning, checkMs, now, log, localDeviceId, labelWorkState, readNeedsElsewhere: readNeeds });
+    this.timer = null; this.closed = false; this.busy = false; this.repairPending = false; this.labeling = null; this.reading = null;
   }
 
   /**
@@ -147,7 +149,8 @@ export class AutoRefreshWorker {
   /** The wait after `failures` failed runs in a row: doubling from one interval, up to four hours or one interval if longer. */
   failureWaitMs(failures) { return Math.min(this.checkMs * 2 ** (failures - 1), Math.max(MAX_FAILURE_BACKOFF_MS, this.checkMs)); }
 
-  readNeeds() {
+  async readNeeds() {
+    if (this.readNeedsElsewhere) return this.readNeedsElsewhere({ now: this.now(), localDeviceId: this.localDeviceId() });
     const database = this.openDatabase();
     try { return refreshNeeds({ dir: this.dir, database, now: this.now(), localDeviceId: this.localDeviceId() }); }
     finally { database.close(); }
@@ -164,7 +167,14 @@ export class AutoRefreshWorker {
     if (this.otherWorkerIsRunning(previous)) return 'running';
     // Backing off after failed runs, or ok runs that left groups without a review: wait for the time the last one set.
     if (previous?.failures && this.now() < Date.parse(previous.nextAt)) return 'backing-off';
-    const needs = this.readNeeds();
+    // The read can take a while: a second check must not start beside it, and Refresh now waits for it.
+    this.busy = true;
+    const reading = this.readNeeds();
+    this.reading = reading.catch(() => {});
+    let needs;
+    try { needs = await reading; }
+    finally { this.busy = false; this.reading = null; }
+    if (this.closed) return 'closed';
     if (!needs.needed) {
       // A run this worker never finished was cut off by a restart.
       const interrupted = previous?.state === 'running';
@@ -174,8 +184,10 @@ export class AutoRefreshWorker {
     return this.run(needs, 'scheduled');
   }
 
-  /** The explicit setup scan may run its own extraction. Other on-demand work waits until setup finishes. */
-  async runNow({ reason }) {
+  /** The explicit setup scan may run its own extraction. Other on-demand work waits until setup finishes.
+   * onStarted is called once something is due and its run begins, which can be long before the answer. */
+  async runNow({ reason, onStarted = null }) {
+    while (this.reading) await this.reading;
     if (this.closed) return 'closed';
     if (this.busy) return 'running';
     if (reason !== 'setup-scan' && this.setupRunning()) return 'setup-running';
@@ -185,7 +197,7 @@ export class AutoRefreshWorker {
     const startedAt = this.iso();
     try {
       let needs;
-      try { needs = this.readNeeds(); }
+      try { needs = await this.readNeeds(); }
       catch (error) {
         // Surface failures that happen before run() can write its normal status, so My Work can explain
         // why an on-demand refresh did not start (for example, a database or saved-ledger read failure).
@@ -199,11 +211,11 @@ export class AutoRefreshWorker {
       }
       // A re-scan that found nothing new starts no agent.
       if (!needs.needed) return 'idle';
-      return await this.run(needs, reason);
+      return await this.run(needs, reason, onStarted);
     } finally { this.busy = false; }
   }
 
-  async run(needs, reason) {
+  async run(needs, reason, onStarted = null) {
     this.busy = true;
     try {
       // With no logged-in agent yet the job says 'waiting-for-agent', and the next ten-minute check tries again.
@@ -211,6 +223,7 @@ export class AutoRefreshWorker {
       const startedAt = this.iso();
       this.write({ state: 'running', pid: process.pid, reason, startedAt, needs, nextAt: null });
       this.log('info', `Work view refresh started (${reason})`, { needs });
+      onStarted?.();
       let outcome;
       try { outcome = await this.runJob({ needs, reason }); }
       catch (error) { outcome = { state: 'failed', agent: null, result: null, error: String(error?.message ?? error).slice(0, 500) }; }

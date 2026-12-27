@@ -33,6 +33,7 @@ import { resolveOpenRouterConfig } from '../../OpenRouterProvider.js';
 import { resolveOpenAICompatConfig } from '../../OpenAICompatProvider.js';
 import { resolveOpenAICompatReasoning } from '../../reasoning-budget.js';
 import { AutoRefreshWorker, refreshIntervalMs } from '../../../work-view/auto-refresh-worker.mjs';
+import { RefreshReader } from '../../../work-view/RefreshReader.js';
 import { buildRefreshTask } from '../../../work-view/refresh-task.js';
 import { HostedIntent } from '../../../work-view/hosted-intent.js';
 import { FocusShareError, FocusShares } from '../../../work-view/focus-share.js';
@@ -504,9 +505,11 @@ export function defaultAutoRefresh(ledgerDir: string, settingsPath = USER_SETTIN
     const state = readSetupState(setupPath);
     return setupActive() || hasPendingInstallSetup(state) || (state.status !== 'complete' && hasActiveSetupSession(setupPath));
   };
+  const reader = new RefreshReader({ databasePath: DB_PATH, ledgerDir });
   return new AutoRefreshWorker({
     dir: ledgerDir,
     openDatabase,
+    readNeeds: context => reader.read(['refresh-needs'], context),
     setupRunning,
     checkMs: refreshIntervalMs(SettingsDefaultsManager.loadFromFile(settingsPath, true, { readOnly: true }).CLAUDE_MEM_WORK_VIEW_REFRESH_INTERVAL_MIN),
     enabled: () => !setupRunning()
@@ -514,7 +517,7 @@ export function defaultAutoRefresh(ledgerDir: string, settingsPath = USER_SETTIN
     runJob: async ({ needs, reason }) => {
       // The judges are read from settings per run, so a provider change applies to the next refresh.
       const setup = reason === 'setup-scan';
-      const task = buildRefreshTask({ needs, reason, dataDir: DATA_DIR, ledgerDir, pluginRoot: getPackageRoot(), openDatabase, localDeviceId, saveFocus,
+      const task = buildRefreshTask({ needs, reason, dataDir: DATA_DIR, ledgerDir, pluginRoot: getPackageRoot(), openDatabase, read: reader.read, localDeviceId, saveFocus,
         judge: setup ? null : configuredJudge(settingsPath), focusJudge: setup ? null : configuredFocusJudge(settingsPath) });
       return { ...(await runAgentTask(task)), steps: task.steps, groupsLeftWithoutReview: task.groupsLeftWithoutReview };
     },
@@ -1796,14 +1799,14 @@ export class WorkViewRoutes extends BaseRouteHandler {
   /** Starts an on-demand refresh and answers before the run ends, which can take many minutes. */
   private startManualRefresh = async (_req: Request, res: Response): Promise<void> => {
     if (!this.autoRefresh) { res.status(503).json({ error: REFRESH_START_REFUSAL.unavailable }); return; }
-    const started = this.autoRefresh.runNow({ reason: 'manual' });
-    // runNow decides before its first await: busy now means a run started, and any other answer is already settled.
-    if (this.autoRefresh.busy) {
-      void started.catch(error => logger.warn('HTTP', 'Manual work-view refresh failed', { error: error instanceof Error ? error.message : String(error) }));
-      res.status(202).json({ state: 'running' });
-      return;
-    }
-    const state = await started;
+    // Answers once it is known whether a run starts: reading what is due happens on another thread first.
+    const state = await new Promise<Awaited<ReturnType<AutoRefreshWorker['runNow']>>>((resolve, reject) => {
+      let began = false;
+      this.autoRefresh!.runNow({ reason: 'manual', onStarted: () => { began = true; resolve('running'); } }).then(resolve, error => {
+        if (began) logger.warn('HTTP', 'Manual work-view refresh failed', { error: error instanceof Error ? error.message : String(error) });
+        reject(error);
+      });
+    });
     if (state === 'setup-running') { res.status(409).json({ error: REFRESH_START_REFUSAL.setupRunning }); return; }
     if (state === 'closed') { res.status(503).json({ error: REFRESH_START_REFUSAL.shuttingDown }); return; }
     res.status(state === 'running' ? 202 : 200).json({ state });

@@ -43,10 +43,12 @@ export class AutoRefreshWorker {
     localDeviceId: () => string;
     /** Jev labels for open work-state items (work-state-labels.mjs); null when the install has no Jev. */
     labelWorkState?: (() => Promise<LabelRunResult | null>) | null;
+    /** refreshNeeds() on another thread (RefreshReader.ts); null reads through openDatabase in place. */
+    readNeeds?: ((context: { now: number; localDeviceId: string }) => Promise<RefreshNeeds>) | null;
   });
   /** Starts a labeling run unless one is going; the promise never rejects. Null without labelWorkState. */
   labelInBackground(): Promise<LabelRunResult | null> | null;
-  /** True from the moment a run starts until it finishes. */
+  /** True from the moment a check reads what is due, or a run starts, until it finishes. */
   readonly busy: boolean;
   status(): RefreshStatus | null;
   /** At startup: marks a "running" record no live worker owns as failed. A failed write is logged and retried at the next check. */
@@ -54,5 +56,6 @@ export class AutoRefreshWorker {
   start(): void;
   close(): void;
   check(): Promise<'closed' | 'disabled' | 'running' | 'backing-off' | 'idle' | RefreshJobOutcome['state']>;
-  runNow(options: { reason: string }): Promise<'closed' | 'setup-running' | 'running' | 'idle' | RefreshJobOutcome['state']>;
+  /** onStarted is called when a run begins; without it only the end of the run answers. */
+  runNow(options: { reason: string; onStarted?: () => void }): Promise<'closed' | 'setup-running' | 'running' | 'idle' | RefreshJobOutcome['state']>;
 }

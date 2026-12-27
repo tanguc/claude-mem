@@ -29,6 +29,7 @@ import { FOCUS_AUTO_PLACE_THRESHOLD, judgeFocusBatch, placesAlone, type FocusJud
 import { isWithdrawnArea, OTHER_FOCUS_AREA_ID, ownerGoalsAreaRows, ownerGoalsSaveKey, PROPOSAL_KINDS, readFocusAreas, routerFocusRows, type FocusArea, type RouterFocusBody } from './my-focus.mjs';
 import { NAV_LABELS } from './nav-words.mjs';
 import { routeUndecided, type RequestJudge } from './request-judge.mjs';
+import type { RefreshRead } from './RefreshReader.js';
 import { RUNTIME_SKILLS } from '../../shared/runtime-skills.js';
 import { batchFailure, checkedGoalsQuoteBoundary, nextOwnerGoalsBatch, OWNER_GOALS_BATCH_BYTES, OWNER_GOALS_QUESTION_BYTES, ownerGoalsCheckpointPath, readOwnerGoalsCheckpoint, renderOwnerGoalsBatch, writeOwnerGoalsCheckpoint, type OwnerGoalsCheckpoint } from './owner-goals-batches.js';
 
@@ -236,6 +237,8 @@ export interface RefreshTaskOptions {
   /** The installed plugin folder holding skills/ and .mcp.json. */
   pluginRoot: string;
   openDatabase: () => LedgerDatabase & { close(): void };
+  /** Runs a read-only request-groups command off the worker's event loop (RefreshReader). Absent: read in place. */
+  read?: RefreshRead;
   /** Files each new conversation under the request it continues before the grouping agent sees it (Jev on
    * a CMEM Pro or OpenRouter install, request-judge.mjs). Null or absent: code links alone route, and the
    * agent decides the rest as before. */
@@ -439,6 +442,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
       finally { database.close(); }
       return output;
     };
+    const read = async (argv: string[]): Promise<any> => options.read ? options.read(argv, { now: now(), localDeviceId }) : cli(argv);
     /** record-focus: checked against the database, then written by the worker. The worker checks the whole answer before
      * its first write, so its refusal (a TypeError) is re-asked; any other failure is not, since a retry would not help. */
     const recordFocus = async (flags: string[], answer: unknown) => {
@@ -793,17 +797,21 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
       // install has it) joins, suggests or starts a request from the opening ask. Only what it cannot
       // place reaches the agent batches below.
       const judgeStartedAt = new Date(now()).toISOString();
-      const judgeDatabase = openDatabase();
-      let routing: Awaited<ReturnType<typeof routeUndecided>>;
-      try { routing = await routeUndecided({ dir: ledgerDir, database: judgeDatabase, judge: options.judge ?? null, now: now(), days: 14, apply: true }); }
-      finally { judgeDatabase.close(); }
-      if (routing.routed.length || routing.unplaced.length) steps.push({ step: 'judge', agent, startedAt: judgeStartedAt, finishedAt: new Date(now()).toISOString(), groups: routing.routed.length });
-      if (routing.routed.length) done.push(`${routing.routed.length} new conversations judged (${routing.counts.joined} joined, ${routing.counts.suggested} suggested, ${routing.counts.new} new)`);
+      let undecided: any = await read(['grouping-input', '--days', '14']);
+      let routing: Awaited<ReturnType<typeof routeUndecided>> | null = null;
+      if (undecided.conversations.length) {
+        const judgeDatabase = openDatabase();
+        try { routing = await routeUndecided({ dir: ledgerDir, database: judgeDatabase, judge: options.judge ?? null, now: now(), days: 14, apply: true }); }
+        finally { judgeDatabase.close(); }
+        undecided = await read(['grouping-input', '--days', '14']);
+      }
+      if (routing && (routing.routed.length || routing.unplaced.length)) steps.push({ step: 'judge', agent, startedAt: judgeStartedAt, finishedAt: new Date(now()).toISOString(), groups: routing.routed.length });
+      if (routing?.routed.length) done.push(`${routing.routed.length} new conversations judged (${routing.counts.joined} joined, ${routing.counts.suggested} suggested, ${routing.counts.new} new)`);
       // Only conversations the ledger has not decided, one project root per question, each beside
       // that root's open requests. Every batch is saved before the next is read, so a later batch
       // sees the requests an earlier one started.
       let grouped = 0, repairedDecisions = 0;
-      for (let input = cli(['grouping-input', '--days', '14']); input.conversations.length; input = cli(['grouping-input', '--days', '14'])) {
+      for (let input = undecided; input.conversations.length; input = await read(['grouping-input', '--days', '14'])) {
         await step('grouping', [
           requestProgress, '---', readOnly,
           // The batch is inline, with its keys named: on a file path alone Codex's light model sometimes
@@ -824,7 +832,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
       }
       if (grouped) done.push(`${grouped} new conversations grouped${repairedDecisions ? ` (${repairedDecisions} decisions repaired after retry)` : ''}`);
 
-      const due: Array<{ groupId: string }> = cli(['pending', '--days', '14', '--limit', '1000000']).groups;
+      const due: Array<{ groupId: string }> = (await read(['pending', '--days', '14', '--limit', '1000000'])).groups;
       let reviewed = 0;
       const coercedReviewFields = new Set<string>(), droppedPreferences = new Set<string>();
       /** One batch of reviews. Like step(), but a refusal re-asks only for the groups that were refused.
@@ -835,7 +843,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
        * failed) still fails the batch unless its retry is saved: leaving that group out on the retry does not
        * forgive it, so a write that keeps failing is never reported as a group the model left out. */
       const reviewBatch = async (groups: Array<{ groupId: string }>, rule: string) => {
-        let shows = groups.map(group => cli(['show', group.groupId]));
+        let shows = await Promise.all(groups.map(group => read(['show', group.groupId])));
         let refusals: string[] = [];
         let rejectedReviews: Array<{ groupId?: string }> = [];
         /** Why a review that was given could not be saved, by group, from either ask. */
@@ -922,7 +930,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
       // reported after they have run.
       let namingError: unknown = null;
       try {
-        const owedTitles: FocusRequestRecord[] = cli(['title-input', '--limit', '1000000']).requests;
+        const owedTitles: FocusRequestRecord[] = (await read(['title-input', '--limit', '1000000'])).requests;
         let named = 0, unnamed = 0;
         for (let index = 0; index < owedTitles.length; index += TITLE_BATCH) {
           const input = { requests: owedTitles.slice(index, index + TITLE_BATCH) };
@@ -953,7 +961,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
         // The focus judge (Jev) asks once per request per run: a request it judged stays judged when a later batch lists it again.
         const focusJudge = options.focusJudge ?? null, threshold = options.focusAutoPlaceThreshold === undefined ? FOCUS_AUTO_PLACE_THRESHOLD : options.focusAutoPlaceThreshold;
         const judged = new Map<string, FocusJudgement>(), placedAlone = new Set<string>();
-        for (let input: FocusInput = cli(['focus-input', '--limit', String(FOCUS_BATCH)]); input.requests.length; input = cli(['focus-input', '--limit', String(FOCUS_BATCH)])) {
+        for (let input: FocusInput = await read(['focus-input', '--limit', String(FOCUS_BATCH)]); input.requests.length; input = await read(['focus-input', '--limit', String(FOCUS_BATCH)])) {
           if (focusJudge) {
             const fresh = input.requests.filter(request => !judged.has(request.anchor));
             if (fresh.length) await timed('focus-judge', async () => {
@@ -996,7 +1004,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
           const none = results.filter(result => result.focusAreaId === 'other').length, unjudged = results.length - picked - none;
           done.push(`${results.length} requests judged for focus (${picked} picked an area, ${none} none, ${unjudged} unjudged${placedAlone.size ? `, ${placedAlone.size} placed without the agent` : ''})`);
         }
-        const other = cli(['focus-input', '--other']);
+        const other = await read(['focus-input', '--other']);
         if (other.due) {
           const saved = await step('focus', sorting(
             `Do only section 4, step 3 (propose focus areas from Other) for the \`focus-input --other\` output (also saved in ${writeInput('focus-input-other', other)}):\n\n\`\`\`json\n${JSON.stringify(other, null, 2)}\n\`\`\`\n\nPlace nothing ("placements": []). Reply with only the JSON that \`record-focus --other\` takes ({"placements": [], "proposals": [...]}), proposing nothing when nothing qualifies.`,
@@ -1012,7 +1020,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
       // A story written in parts takes several calls, so a review can move while it is being written. The story is
       // recorded as of this read, so a review that moves after it still counts as news for the next refresh.
       const storyReadAt = now();
-      const storyInput = cli(['story-input']);
+      const storyInput = await read(['story-input']);
       if (storyInput.reviews.length) {
         // One question held every moved review with no cap, so once enough reviews piled up the question
         // outgrew the model's window and every later refresh failed the same way (#6226). The reviews are

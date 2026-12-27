@@ -9,6 +9,8 @@ import { RecoveryError, SyncRecovery, type RecoveryScope } from '../sync/SyncRec
 import { getNativeContentOperation } from '../sync/CloudSync.js';
 import { listConflictEvidence, readLocalConflictEvidence, SyncRecoveryError } from '../sync/SyncConflictEvidence.js';
 import type { ContentKind } from '../sync/CanonicalContent.js';
+import { runCli } from './request-groups.mjs';
+import type { RefreshReadRequest, RefreshReadResponse } from './RefreshReader.js';
 
 if (!parentPort) throw new Error('Work view reader requires a worker thread');
 
@@ -28,6 +30,22 @@ if (workerData.kind === 'shared-work-sync') {
     try { diagnostic = adapter.reconcile(); }
     catch { diagnostic = { error: 'Shared work could not be refreshed; retrying.' }; }
     parentPort!.postMessage({ changed, rulesChanged, diagnostic });
+  });
+} else if (workerData.kind === 'my-work-refresh') {
+  parentPort.on('message', ({ id, argv, ledgerDir, localDeviceId, now }: RefreshReadRequest) => {
+    let response: RefreshReadResponse;
+    try {
+      const database = new Database(workerData.databasePath, { readonly: true, create: false });
+      try {
+        database.exec('PRAGMA busy_timeout = 1500');
+        let result: unknown;
+        runCli(argv, { dir: ledgerDir, database, now, localDeviceId, print: value => { result = value; } });
+        response = { id, ok: true, result };
+      } finally { database.close(); }
+    } catch (error) {
+      response = { id, ok: false, name: error instanceof Error ? error.name : 'Error', message: error instanceof Error ? error.message : String(error) };
+    }
+    parentPort!.postMessage(response);
   });
 } else if (workerData.kind === 'sync-recovery') {
   const db = new Database(workerData.databasePath, { readonly: true });
