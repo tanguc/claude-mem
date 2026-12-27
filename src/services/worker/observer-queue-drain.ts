@@ -22,6 +22,13 @@ export const OBSERVER_QUEUE_STORE_DEBOUNCE_MS = 2_000;
 export const OBSERVER_QUEUE_MIN_AGE_MS = 15_000;
 
 /**
+ * Feeding is file and SQLite work that never leaves the event loop by itself:
+ * at boot, 2,000 queued inputs kept /api/health waiting 17 s. The drain hands
+ * the loop back after this long.
+ */
+export const OBSERVER_QUEUE_DRAIN_SLICE_MS = 25;
+
+/**
  * - `queued`: the input is in the RAM buffer.
  * - `settled`: ingest stored, skipped or held it; its file is handled.
  * - `blocked`: it could not be taken now (buffer full, a DB error): it stays
@@ -148,19 +155,25 @@ export class ObserverQueueDrainer {
     let settled = 0;
     let held = 0;
     const blocked = new Set<string>();
+    const left = new Set<string>();
+    let sliceStart = performance.now();
 
     for (const item of index) {
+      if (performance.now() - sliceStart > OBSERVER_QUEUE_DRAIN_SLICE_MS) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStart = performance.now();
+      }
       if (this.stopped) break;
-      if (removeIfHeld(queue, item.key)) continue;
       if (this.deps.isLive(item.key)) continue;
       if (now - item.enqueuedAtEpochMs < OBSERVER_QUEUE_MIN_AGE_MS) continue;
+      const sessionKey = JSON.stringify([item.contentSessionId, item.platformSource]);
+      if (captureEnabled && blocked.has(sessionKey)) continue;
+      if (captureEnabled && !this.deps.hasRoom()) break;
+      if (removeIfHeld(queue, item.key)) { left.add(item.key); continue; }
       if (!captureEnabled) {
-        if (queue.hold(item.key, 'observer_capture_disabled')) held++;
+        if (queue.hold(item.key, 'observer_capture_disabled')) { held++; left.add(item.key); }
         continue;
       }
-      const sessionKey = JSON.stringify([item.contentSessionId, item.platformSource]);
-      if (blocked.has(sessionKey)) continue;
-      if (!this.deps.hasRoom()) break;
 
       const entry = queue.read(item.key);
       if (!entry) continue;
@@ -172,7 +185,7 @@ export class ObserverQueueDrainer {
         queue.recordPaidSends(entry.key, paidSends);
       }
       if (paidSends >= maxPaidSends) {
-        if (queue.hold(entry.key, 'paid_send_budget_spent')) held++;
+        if (queue.hold(entry.key, 'paid_send_budget_spent')) { held++; left.add(entry.key); }
         continue;
       }
 
@@ -191,18 +204,19 @@ export class ObserverQueueDrainer {
         if (!this.deps.isLive(entry.key)) blocked.add(sessionKey);
       } else if (outcome === 'settled') {
         settled++;
+        left.add(entry.key);
       } else if (outcome === 'unknown_session') {
         // The session's init may still land inside the grace window; past it,
         // it never will. Its newer inputs are not held back: an observation is
         // what creates a session (the hook spool drain reasons the same way).
         if (now - entry.enqueuedAtEpochMs > HOOK_SPOOL_SESSION_END_UNKNOWN_GRACE_MS
-          && queue.hold(entry.key, 'unknown_session')) held++;
+          && queue.hold(entry.key, 'unknown_session')) { held++; left.add(entry.key); }
       } else {
         blocked.add(sessionKey);
       }
     }
 
-    const stats = await queue.stats();
+    const stats = await queue.stats(index.filter(item => !left.has(item.key)));
     this.report(stats);
     const result = { fed, settled, held, blockedSessions: blocked.size, stats };
     this.lastResult = result;

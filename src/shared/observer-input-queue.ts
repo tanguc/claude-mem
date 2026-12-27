@@ -153,15 +153,9 @@ function monotonicNowEpochMs(): number {
   return lastEnqueuedAtEpochMs;
 }
 
-interface CachedIndexEntry {
-  mtimeMs: number;
-  size: number;
-  entry: ObserverQueueIndexEntry;
-}
-
 export class ObserverInputQueue {
-  /** Parsed metadata by filename, refreshed only when a file's mtime or size changes. */
-  private readonly indexCache = new Map<string, CachedIndexEntry>();
+  /** Parsed metadata by filename. A file's session and time never change, so each file is read once. */
+  private readonly indexCache = new Map<string, ObserverQueueIndexEntry>();
 
   constructor(readonly directory: string = resolveObserverQueueDirectory()) {}
 
@@ -346,8 +340,9 @@ export class ObserverInputQueue {
   }
 
   /**
-   * Queued (not held) inputs, oldest first. Reads only files that changed
-   * since the last call; the payloads themselves are read on demand.
+   * Queued (not held) inputs, oldest first. Reads only files it has not seen,
+   * since a drain follows every stored result and the queue can hold
+   * thousands; the payloads themselves are read on demand.
    */
   async index(): Promise<ObserverQueueIndexEntry[]> {
     let filenames: string[];
@@ -366,18 +361,12 @@ export class ObserverInputQueue {
 
     const entries: ObserverQueueIndexEntry[] = [];
     for (const filename of filenames) {
-      const path = join(this.directory, filename);
-      let info: { mtimeMs: number; size: number };
-      try {
-        info = await stat(path);
-      } catch {
-        continue;
-      }
       const cached = this.indexCache.get(filename);
-      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
-        entries.push(cached.entry);
+      if (cached) {
+        entries.push(cached);
         continue;
       }
+      const path = join(this.directory, filename);
       const key = filename.slice(0, -'.json'.length);
       let raw: string;
       try {
@@ -396,9 +385,9 @@ export class ObserverInputQueue {
         contentSessionId: parsed.payload.contentSessionId,
         platformSource: parsed.payload.platformSource,
         enqueuedAtEpochMs: parsed.enqueuedAtEpochMs,
-        bytes: info.size,
+        bytes: Buffer.byteLength(raw),
       };
-      this.indexCache.set(filename, { mtimeMs: info.mtimeMs, size: info.size, entry });
+      this.indexCache.set(filename, entry);
       entries.push(entry);
     }
     return entries.sort((a, b) => a.enqueuedAtEpochMs - b.enqueuedAtEpochMs || a.key.localeCompare(b.key));

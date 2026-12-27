@@ -76,6 +76,21 @@ async function ingestAll(ids: string[], contentSessionId = 'content-a'): Promise
 }
 
 describe('durable observer queue in the worker', () => {
+  it('lets the event loop run while it feeds a long queue', async () => {
+    const { drainer } = bootWorker();
+    for (let i = 0; i < 40; i++) queue.write('observation', tool(`t${i}`, `content-${i}`), { enqueuedAtEpochMs: 1_000 + i });
+    let turns = 0;
+    let done = false;
+    const count = () => { if (!done) { turns++; setImmediate(count); } };
+    setImmediate(count);
+    // feeding is synchronous work behind a promise, 5 ms each here
+    const result = await drainer({ feed: async () => { Bun.sleepSync(5); return 'settled'; } }).drainOnce();
+    done = true;
+    expect(result.settled).toBe(40);
+    expect(result.stats.files).toBe(0);
+    expect(turns).toBeGreaterThan(5);
+  });
+
   it('writes the input to disk before it is buffered', async () => {
     const { manager } = bootWorker();
     const queueObservation = manager.queueObservation.bind(manager);
