@@ -2227,6 +2227,8 @@ export class SessionStore {
   private ensureSessionCatalogRecencyIndex(): void {
     this.db.run(`CREATE INDEX IF NOT EXISTS idx_sdk_sessions_project_nocase_recent
       ON sdk_sessions(project COLLATE NOCASE, started_at_epoch DESC, id DESC)`);
+    // My Work counts each session's observations and asks for the newest.
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_observations_session_activity ON observations(memory_session_id, created_at_epoch)');
   }
 
   // v64 — projectReadKeys (context cache, every SessionStart render) reads
