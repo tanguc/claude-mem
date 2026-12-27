@@ -318,8 +318,12 @@ export class DataRoutes extends BaseRouteHandler {
     const limit = Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined;
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
 
-    const db = this.dbManager.getSessionStore().db;
-    const observations = getObservationsByFilePath(db, candidatePaths, { projects, limit, platformSource });
+    // The file-read hook adds these notes to its session unasked, so it names
+    // the session: only one on an observer route sees that route's notes.
+    const store = this.dbManager.getSessionStore();
+    const asker = typeof req.query.contentSessionId === 'string' ? req.query.contentSessionId : undefined;
+    const observerRoute = asker ? store.getObserverRouteOf(asker, platformSource) : null;
+    const observations = getObservationsByFilePath(store.db, candidatePaths, { projects, limit, platformSource, observerRoute });
 
     res.json({ observations, count: observations.length });
   });

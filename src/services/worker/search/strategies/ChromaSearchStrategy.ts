@@ -54,6 +54,7 @@ export class ChromaSearchStrategy {
       project,
       projects,
       platformSource,
+      visibleToRoute,
       dateRange,
       orderBy = 'date_desc',
       ignoreDefaultRecencyWindow = false
@@ -78,7 +79,7 @@ export class ChromaSearchStrategy {
       searchObservations, searchSessions, searchPrompts,
       obsType, concepts, files, orderBy, limit, offset, project,
       projects: readKeys.length > 0 ? readKeys : undefined,
-      platformSource, dateRange, ignoreDefaultRecencyWindow
+      platformSource, visibleToRoute, dateRange, ignoreDefaultRecencyWindow
     });
   }
 
@@ -98,6 +99,7 @@ export class ChromaSearchStrategy {
       project?: string;
       projects?: string[];
       platformSource?: string;
+      visibleToRoute?: string | null;
       dateRange?: DateRange;
       ignoreDefaultRecencyWindow: boolean;
     }
@@ -138,7 +140,7 @@ export class ChromaSearchStrategy {
       const categorized = this.categorizeByDocType(chromaResults, options);
       results = {
         observations: this.hydrateCandidates(categorized.obsIds, observationCache, ids =>
-          this.sessionStore.getObservationsByIds(ids, { ...sqlOptions, type: options.obsType, concepts: options.concepts, files: options.files }), options.orderBy, acceptsDate),
+          this.sessionStore.getObservationsByIds(ids, { ...sqlOptions, visibleToRoute: options.visibleToRoute, type: options.obsType, concepts: options.concepts, files: options.files }), options.orderBy, acceptsDate),
         sessions: this.hydrateCandidates(categorized.sessionIds, sessionCache, ids =>
           this.sessionStore.getSessionSummariesByIds(ids, sqlOptions), options.orderBy, acceptsDate),
         prompts: this.hydrateCandidates(categorized.promptIds, promptCache, ids =>

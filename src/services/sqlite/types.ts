@@ -56,6 +56,8 @@ export interface SearchFilters {
   /** Every key a checkout reads; when set, it scopes the search instead of `project` (gate P2-5). */
   projects?: string[];
   platformSource?: string;
+  /** Set (null included) by a read nobody asked for: only what this observer route may see. Absent searches everything. */
+  visibleToRoute?: string | null;
   type?: ObservationRow['type'] | ObservationRow['type'][];
   concepts?: string | string[];
   files?: string | string[];

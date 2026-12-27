@@ -8,6 +8,7 @@ import { isWorkProductField, productsFromFields, readProductRecords } from './wo
 import { agentStopFor, readAgentStops } from './agent-lifecycle.mjs';
 import { withDerivedProjects } from './session-project.mjs';
 import { observationMediaFromMetadata } from '../media/feed.js';
+import { storesObserverRoutes } from '../../shared/observer-route-visibility.js';
 import { appliedLabel, workStateItems } from './work-state-labels.mjs';
 import { GROK_BUILD_PLATFORM_SOURCE } from '../../shared/platform-source.js';
 const PROJECT_KEY = (value) => String(value ?? '').replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -109,7 +110,7 @@ export function readAgentRecords(database, { observationLimit = 300, summaryLimi
   const predicates = [], args = [];
   if (ids.length) { predicates.push(`id IN (${ids.map(() => '?')})`); args.push(...ids); }
   if (memoryIds.length) { predicates.push(`memory_session_id IN (${memoryIds.map(() => '?')})`); args.push(...memoryIds); }
-  const columns = 'id, project, platform_source, content_session_id, memory_session_id, user_prompt, custom_title, status, started_at_epoch, completed_at_epoch';
+  const columns = `id, project, platform_source, content_session_id, memory_session_id, user_prompt, custom_title, status, started_at_epoch, completed_at_epoch${storesObserverRoutes(database) ? ', observer_route' : ''}`;
   const loaded = new Map((predicates.length ? safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE ${predicates.join(' OR ')}`, args) : []).map((session) => [session.id, session]));
   const recentAsks = safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE id IN (
     SELECT session_db_id FROM user_prompts WHERE created_at_epoch >= ? GROUP BY session_db_id ORDER BY MAX(created_at_epoch) DESC LIMIT ?)`, [now - REQUEST_WINDOW_MS, requestSessionLimit]);

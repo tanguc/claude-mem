@@ -13,7 +13,7 @@ function makeSearchManager({
   return new SearchManager(
     { searchObservations: mock(() => []), searchSessions: mock(() => []), searchUserPrompts: mock(() => []), ...search } as any,
     {
-      getObservationsByIds: mock(() => []), getSessionSummariesByIds: mock(() => []), getUserPromptsByIds: mock(() => []),
+      getObservationsByIds: mock(() => []), getSessionSummariesByIds: mock(() => []), getUserPromptsByIds: mock(() => []), findRoutedSessionIds: mock(() => new Set()),
       getProjectReadKeys: (projects: string[]) => projects, ...store,
     } as any,
     chroma as any, formatter as any, timeline as any, recencyWindowMs,

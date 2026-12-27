@@ -22,6 +22,7 @@ import { resolvePythonCommand } from './python.js';
 import { parseBoundedNumber } from '../../shared/bounded-setting.js';
 import { DEFAULT_API_AGENT_LIMITS, type ApiAgentLimits } from '../../shared/api-agent-limits.js';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import { routedContentSessionIds } from '../../shared/observer-route-visibility.js';
 import { logger } from '../../utils/logger.js';
 import { FOCUS_BATCH, readGoals, readLedger, runCli, storyInput as buildStoryInput, TITLE_BATCH, validateFocusAnswer, validateGroupingAnswer, validateStory, trimStoryPreferences, validateTitleAnswer, type FocusInput, type FocusRequestRecord, type LedgerDatabase, type RefreshNeeds } from './request-groups.mjs';
 import { FOCUS_AUTO_PLACE_THRESHOLD, judgeFocusBatch, placesAlone, type FocusJudge, type FocusJudgement } from './focus-judge.mjs';
@@ -329,7 +330,16 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
   const now = options.now ?? Date.now;
   const paths = skillPaths(pluginRoot);
   const goalsFolder = join(ledgerDir, 'owner-goals', localDay(now()));
-  const writeOwnerPrompts = options.writeOwnerPrompts ?? ((folder, sinceMinute) => writeOwnerPromptsFile({ folder, sinceMinute }));
+  const routedSessionIds = () => {
+    const database = openDatabase();
+    try { return routedContentSessionIds(database); } finally { database.close(); }
+  };
+  const writeOwnerPrompts = options.writeOwnerPrompts
+    ?? ((folder, sinceMinute) => writeOwnerPromptsFile({ folder, sinceMinute, excludedSessionIds: routedSessionIds() }));
+  // A search tool finds everything, and nobody asks here: once a session is on an observer route
+  // (CLAUDE_MEM_OBSERVER_ROUTES), the steps work from their input files alone, as on every other agent.
+  let memoryTools: boolean | null = null;
+  const mayUseMemoryTools = () => memoryTools ??= routedSessionIds().size === 0;
   // Owner-goals step 1 is the prompt importer's (one filter for every agent), run once as the task's prepare step:
   // with saved goals, it also writes the prompts typed since they were saved (new-owner-prompts.md).
   let savedGoals: ReturnType<typeof readGoals> | null = null;
@@ -580,7 +590,7 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
     };
     const readOnly = [
       'You are running in a read-only sandbox for claude-mem\'s automatic refresh: you cannot run commands that write or save. Nobody is watching, so never ask a question.',
-      agent === 'claude-code'
+      agent === 'claude-code' && mayUseMemoryTools()
         ? 'Search claude-mem memory with its MCP tools (search, timeline, get_observations) for evidence beyond the input files.'
         : 'You have no memory tools: the input files hold the evidence (each conversation\'s asks and observations). Where the skill says to search memory, use them instead.',
     ].join(' ');
@@ -1097,13 +1107,16 @@ export function buildRefreshTask(options: RefreshTaskOptions): AgentTask & {
     ...resolveRefreshAgents(dataDir, reason === 'setup-scan'),
     // The work-view folder holds every input file; the data dir above it holds .env and settings.json.
     cwd: ledgerDir,
-    claudeCode: {
-      // The plugin is loaded for its memory-search MCP server; steps read their input files and search memory, nothing else.
-      plugins: [{ type: 'local', path: pluginRoot }],
-      tools: ['Read', 'Grep', 'Glob'],
-      allowedTools: MEMORY_TOOLS.map(tool => `${PLUGIN_MCP_PREFIX}${tool}`),
-      // Prompts carry untrusted conversation text, so file reads are held to the input files' folder.
-      readableFolders: [ledgerDir],
+    get claudeCode() {
+      const memory = mayUseMemoryTools();
+      return {
+        // The plugin is loaded for its memory-search MCP server; steps read their input files and search memory, nothing else.
+        plugins: memory ? [{ type: 'local' as const, path: pluginRoot }] : [],
+        tools: ['Read', 'Grep', 'Glob'],
+        allowedTools: memory ? MEMORY_TOOLS.map(tool => `${PLUGIN_MCP_PREFIX}${tool}`) : [],
+        // Prompts carry untrusted conversation text, so file reads are held to the input files' folder.
+        readableFolders: [ledgerDir],
+      };
     },
     run,
     prepare: needs.goalsStale ? prepareGoals : undefined,

@@ -5,6 +5,8 @@ import { logger } from '../../utils/logger.js';
 import { formatTime } from '../../shared/timeline-formatting.js';
 
 const CHARS_PER_TOKEN_ESTIMATE = 4;
+/** Marks a result from a session on an observer route (CLAUDE_MEM_OBSERVER_ROUTES). */
+const ROUTED_TAG = '[routed] ';
 
 export const singleLineTitle = (value: string): string => value.replace(/[\r\n\u2028\u2029]+/g, ' ');
 
@@ -74,7 +76,7 @@ Tips:
 |----|------|---|-------|------|`;
   }
 
-  formatObservationSearchRow(obs: ObservationSearchResult, lastTime: string): { row: string; time: string } {
+  formatObservationSearchRow(obs: ObservationSearchResult, lastTime: string, isRouted = false): { row: string; time: string } {
     const id = `#${obs.id}`;
     const time = formatTime(obs.created_at_epoch);
     const icon = ModeManager.getInstance().getTypeIcon(obs.type);
@@ -84,12 +86,12 @@ Tips:
     const timeDisplay = time === lastTime ? '″' : time;
 
     return {
-      row: `| ${id} | ${timeDisplay} | ${icon} | ${title} | ~${readTokens} |`,
+      row: `| ${id} | ${timeDisplay} | ${icon} | ${isRouted ? ROUTED_TAG : ''}${title} | ~${readTokens} |`,
       time
     };
   }
 
-  formatSessionSearchRow(session: SessionSummarySearchResult, lastTime: string): { row: string; time: string } {
+  formatSessionSearchRow(session: SessionSummarySearchResult, lastTime: string, isRouted = false): { row: string; time: string } {
     const id = `#S${session.id}`;
     const time = formatTime(session.created_at_epoch);
     const icon = '🎯';
@@ -98,12 +100,12 @@ Tips:
     const timeDisplay = time === lastTime ? '″' : time;
 
     return {
-      row: `| ${id} | ${timeDisplay} | ${icon} | ${title} | - |`,
+      row: `| ${id} | ${timeDisplay} | ${icon} | ${isRouted ? ROUTED_TAG : ''}${title} | - |`,
       time
     };
   }
 
-  formatUserPromptSearchRow(prompt: UserPromptSearchResult, lastTime: string): { row: string; time: string } {
+  formatUserPromptSearchRow(prompt: UserPromptSearchResult, lastTime: string, isRouted = false): { row: string; time: string } {
     const id = `#P${prompt.id}`;
     const time = formatTime(prompt.created_at_epoch);
     const icon = '💬';
@@ -115,7 +117,7 @@ Tips:
     const timeDisplay = time === lastTime ? '″' : time;
 
     return {
-      row: `| ${id} | ${timeDisplay} | ${icon} | ${title} | - |`,
+      row: `| ${id} | ${timeDisplay} | ${icon} | ${isRouted ? ROUTED_TAG : ''}${title} | - |`,
       time
     };
   }

@@ -68,12 +68,16 @@ export async function writeOwnerPromptsFile(options: {
   folder: string;
   days?: number;
   sinceMinute?: string | null;
+  /** Sessions on an observer route: the refresh sends these files to a model, so their prompts stay out. */
+  excludedSessionIds?: ReadonlySet<string>;
   now?: number;
   scan?: typeof scanOwnerPrompts;
   scanOptions?: Omit<PromptScanOptions, 'sinceEpochMs'>;
 }): Promise<OwnerPromptsFile> {
   const days = options.days ?? PROMPT_SCAN_WINDOW_DAYS;
-  const result = await (options.scan ?? scanOwnerPrompts)({ ...options.scanOptions, sinceEpochMs: scanWindowStart(options.now ?? Date.now(), days) });
+  const scanned = await (options.scan ?? scanOwnerPrompts)({ ...options.scanOptions, sinceEpochMs: scanWindowStart(options.now ?? Date.now(), days) });
+  const isKept = (prompt: OwnerPrompt) => !options.excludedSessionIds?.has(prompt.sessionId);
+  const result = { ownerPrompts: scanned.ownerPrompts.filter(isKept), agentWritten: scanned.agentWritten.filter(isKept) };
   mkdirSync(options.folder, { recursive: true });
   const path = join(options.folder, 'owner-prompts.md');
   const sections = result.ownerPrompts.map(prompt => ({

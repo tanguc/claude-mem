@@ -796,6 +796,10 @@ export class SearchManager {
 
     const limitedResults = allResults.slice(0, options.limit || 20);
 
+    const sessionIdOf = (data: any): string => data.memory_session_id ?? data.content_session_id ?? '';
+    const routedSessionIds = this.sessionStore.findRoutedSessionIds(limitedResults.map(result => sessionIdOf(result.data)));
+    const isRouted = (data: any): boolean => routedSessionIds.has(sessionIdOf(data));
+
     const cwd = process.cwd();
     const resultsByDate = groupByDate(
       limitedResults,
@@ -832,15 +836,15 @@ export class SearchManager {
         let lastTime = '';
         for (const result of fileResults) {
           if (result.type === 'observation') {
-            const formatted = this.formatter.formatObservationSearchRow(result.data as ObservationSearchResult, lastTime);
+            const formatted = this.formatter.formatObservationSearchRow(result.data as ObservationSearchResult, lastTime, isRouted(result.data));
             lines.push(formatted.row);
             lastTime = formatted.time;
           } else if (result.type === 'session') {
-            const formatted = this.formatter.formatSessionSearchRow(result.data as SessionSummarySearchResult, lastTime);
+            const formatted = this.formatter.formatSessionSearchRow(result.data as SessionSummarySearchResult, lastTime, isRouted(result.data));
             lines.push(formatted.row);
             lastTime = formatted.time;
           } else {
-            const formatted = this.formatter.formatUserPromptSearchRow(result.data as UserPromptSearchResult, lastTime);
+            const formatted = this.formatter.formatUserPromptSearchRow(result.data as UserPromptSearchResult, lastTime, isRouted(result.data));
             lines.push(formatted.row);
             lastTime = formatted.time;
           }

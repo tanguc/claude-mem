@@ -154,8 +154,9 @@ export async function labelItem(client, item, now) {
  * writes the file. Labels and failures of versions that are no longer an open item's latest are removed, so the
  * file holds only current open items. Returns what it did; throws only when the database or file cannot be read. */
 export async function labelOpenWorkState({ dir, database, client, localDeviceId = '', now = Date.now, intervalMs = LABEL_CALL_INTERVAL_MS, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
-  // Replayed exactly as My Work replays them (data-source.mjs), so each label's key is the version the view shows.
-  const items = workStateItems(reduceWorkState(readWorkStateRows(database), { currentProject: '', localDeviceId })).filter((item) => item.isOpen && item.latestEntryId > 0);
+  // Replayed as My Work replays them (data-source.mjs), so each label's key is the version the view shows. Entries
+  // of sessions on an observer route are not sent; an item they changed last keeps its recorded status.
+  const items = workStateItems(reduceWorkState(readWorkStateRows(database, { unroutedOnly: true }), { currentProject: '', localDeviceId })).filter((item) => item.isOpen && item.latestEntryId > 0);
   const previous = readWorkStateLabels(dir);
   const current = new Set(items.map((item) => item.labelKey));
   const keep = (record) => Object.fromEntries(Object.entries(record).filter(([entryId]) => current.has(entryId)));

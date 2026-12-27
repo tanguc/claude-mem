@@ -26,6 +26,7 @@ export class SQLiteSearchStrategy {
       project,
       projects,
       platformSource,
+      visibleToRoute,
       dateRange,
       orderBy = 'date_desc'
     } = options;
@@ -38,7 +39,7 @@ export class SQLiteSearchStrategy {
     let sessions: SessionSummarySearchResult[] = [];
     let prompts: UserPromptSearchResult[] = [];
 
-    const baseOptions = { limit, offset, orderBy, project, projects, platformSource, dateRange };
+    const baseOptions = { limit, offset, orderBy, project, projects, platformSource, visibleToRoute, dateRange };
 
     logger.debug('SEARCH', 'SQLiteSearchStrategy: SQLite query', {
       searchType,
@@ -90,7 +91,7 @@ export class SQLiteSearchStrategy {
     observations: ObservationSearchResult[];
     sessions: SessionSummarySearchResult[];
   } {
-    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, offset, project, projects, platformSource, dateRange, orderBy = 'date_desc', isFolder } = options;
-    return this.sessionSearch.findByFile(filePath, { limit, offset, project, projects, platformSource, dateRange, orderBy, isFolder });
+    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, offset, project, projects, platformSource, visibleToRoute, dateRange, orderBy = 'date_desc', isFolder } = options;
+    return this.sessionSearch.findByFile(filePath, { limit, offset, project, projects, platformSource, visibleToRoute, dateRange, orderBy, isFolder });
   }
 }

@@ -20,6 +20,8 @@ import { getProjectContext } from '../../utils/project-name.js';
 import { HOOK_EXIT_CODES, HOOK_TIMEOUTS } from '../../shared/hook-constants.js';
 import { logger } from '../../utils/logger.js';
 import { loadFromFileOnce } from '../../shared/hook-settings.js';
+import { decideObserverRoute, OBSERVER_ROUTES_SETTING } from '../../shared/observer-routes.js';
+import { observerRouteSignals } from '../observer-route-signals.js';
 import { shouldTrackProject } from '../../shared/should-track-project.js';
 import { isProjectExcluded } from '../../utils/project-filter.js';
 import { readStaleMarker } from '../../shared/oauth-token.js';
@@ -622,12 +624,19 @@ export const contextHandler: EventHandler = {
     // "Include last message" picks the prior session's reply by excluding this
     // one, so the worker gets the session id and SessionStart is answered live.
     const showLastMessage = settings.CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE === 'true';
+    // Decided from this start's own signals, since the session may be new to the
+    // worker. A session whose route is not known yet reads what any other reads.
+    const { observerRoute: flag, sessionModels } = observerRouteSignals(input, { settings });
+    const routeDecision = decideObserverRoute(settings[OBSERVER_ROUTES_SETTING], { flag, sessionModels, projects: [context.primary] });
+    const observerRoute = routeDecision.kind === 'none' ? null : routeDecision.name;
+    // Cached blocks are shared by every session: neither a prior reply nor a route's notes are in them.
+    const needsLiveAnswer = showLastMessage || observerRoute !== null;
 
     // Precomputed SessionStart context (liveness plan, Phase 6): the worker
     // keeps each variant it has served rendered on disk, keyed exactly like
     // the inject URLs below. A hit needs no worker at all; a miss takes the
-    // live path. A cached block never carries the prior reply, so with
-    // "Include last message" on it is read only when the worker cannot answer.
+    // live path. A session that needs a live answer reads one only when the
+    // worker cannot give it.
     const cacheNowEpochMs = Date.now();
     const cacheSource = platformSourceParam ? normalizedPlatformSource : undefined;
     const readCachedVariant = (projects: string[], colors: boolean): string | null => {
@@ -652,7 +661,7 @@ export const contextHandler: EventHandler = {
     // Cache first (#6403): with every project and no exclusions, the variant
     // under the last stored catalog is served without asking the worker. The
     // catalog is asked only on a miss.
-    const storedScope = serverRuntime || showLastMessage ? null : storedCatalogScope(settings, context.allProjects);
+    const storedScope = serverRuntime || needsLiveAnswer ? null : storedCatalogScope(settings, context.allProjects);
     const storedHit = storedScope ? readCachedVariant(storedScope, false) : null;
     const { projects: scopeProjects, timelineSkip, cacheFallbackProjects } = storedScope && storedHit !== null
       ? { projects: storedScope, timelineSkip: null, cacheFallbackProjects: null }
@@ -675,8 +684,9 @@ export const contextHandler: EventHandler = {
       return null;
     };
     const sessionParam = showLastMessage && input.sessionId ? `&sessionId=${encodeURIComponent(input.sessionId)}` : '';
+    const routeParam = observerRoute ? `&observerRoute=${encodeURIComponent(observerRoute)}` : '';
     const noticeBudgetParam = noticeReserveChars ? `&reserveChars=${noticeReserveChars}` : '';
-    const apiPath = `/api/context/inject?${projectsQuery}${platformSourceParam}&cwd=${encodeURIComponent(cwd)}${sessionParam}${noticeBudgetParam}`;
+    const apiPath = `/api/context/inject?${projectsQuery}${platformSourceParam}&cwd=${encodeURIComponent(cwd)}${sessionParam}${routeParam}${noticeBudgetParam}`;
     const colorApiPath = input.platform === 'claude-code' ? `${apiPath}&colors=true` : apiPath;
 
     const serverRender = serverRuntime
@@ -695,7 +705,7 @@ export const contextHandler: EventHandler = {
         )
       : null;
 
-    const cachedModelContext = showLastMessage ? null : storedHit ?? readCachedRender(false);
+    const cachedModelContext = needsLiveAnswer ? null : storedHit ?? readCachedRender(false);
 
     // ponytail: Codex's MCP normally starts the worker; this one bounded
     // fallback covers cold sessions without the old startup process chain.
@@ -720,7 +730,7 @@ export const contextHandler: EventHandler = {
       await recordWorkerUnreachable();
       return noticeOnlyResult(userNotice(await consumeWorkerOutageNotice(input.sessionId)));
     }
-    if (showLastMessage && isWorkerFallback(contextResult)) {
+    if (needsLiveAnswer && isWorkerFallback(contextResult)) {
       const cachedFallback = readCachedRender(false);
       if (cachedFallback !== null) {
         contextResult = cachedFallback;
@@ -751,11 +761,11 @@ export const contextHandler: EventHandler = {
       try {
         const colorResult = serverRender
           ? serverRender.terminal
-          : (showLastMessage ? null : readCachedRender(colors))
+          : (needsLiveAnswer ? null : readCachedRender(colors))
             ?? await executeWithWorkerFallback<string>(colorApiPath, 'GET', undefined, workerOptions);
         if (!isWorkerFallback(colorResult) && typeof colorResult === 'string') {
           coloredTimeline = colorResult.trim();
-        } else if (showLastMessage && isWorkerFallback(colorResult)) {
+        } else if (needsLiveAnswer && isWorkerFallback(colorResult)) {
           coloredTimeline = readCachedRender(colors)?.trim() ?? '';
         }
       } catch (error) {

@@ -686,8 +686,8 @@ export async function generateContextWithStats(
     // Every key these projects are stored under, including one hop of a merge
     // chain, so a `project merge` brings the merged project's adopted rows along.
     const queryProjects = projectReadKeys(rawDb, scope.projects.length > 1 ? scope.projects : [scope.project]);
-    const observations = queryObservationsMulti(db, queryProjects, scope.config, scope.platformSource);
-    const summaries = querySummariesMulti(db, queryProjects, scope.config, scope.platformSource);
+    const observations = queryObservationsMulti(db, queryProjects, scope.config, scope.platformSource, input?.observerRoute);
+    const summaries = querySummariesMulti(db, queryProjects, scope.config, scope.platformSource, input?.observerRoute);
     return { ...renderContextFromRows({ observations, summaries }, input, forHuman, scope), readKeys: queryProjects };
   } finally {
     rawDb.close();

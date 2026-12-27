@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { workStateVisibleToRouteSql } from '../../shared/observer-route-visibility.js';
 import { logger } from '../../utils/logger.js';
 import { isSharedWorkList } from '../work-view/shared-records.mjs';
 
@@ -104,10 +105,12 @@ export function getWorkStateEntries(
   projects: string[],
   listName?: string,
   localDeviceId = '',
+  visibleToRoute?: string | null,
 ): WorkStateEntry[] {
   if (projects.length === 0 || isSharedWorkList(listName)) return [];
   const placeholders = projects.map(() => '?').join(', ');
   const listFilter = listName === undefined ? '' : ' AND list_name = ?';
+  const routeFilter = visibleToRoute === undefined ? '' : ` AND ${workStateVisibleToRouteSql('work_state_entries')}`;
   // Shared My Work stores large opaque payloads in this table. Exclude them
   // before sorting/materializing the public list history. The two predicates
   // together match isSharedWorkList's /^__my_work_v\d+:/ exactly: GLOB's '*'
@@ -115,7 +118,7 @@ export function getWorkStateEntries(
   const statement = db.prepare(`
     SELECT id, project, list_name, fields, created_at_epoch
     FROM work_state_entries
-    WHERE project COLLATE NOCASE IN (${placeholders})${listFilter}
+    WHERE project COLLATE NOCASE IN (${placeholders})${listFilter}${routeFilter}
       AND NOT (
         list_name GLOB '__my_work_v[0-9]*:*'
         AND substr(list_name, 12, instr(substr(list_name, 12), ':') - 1) NOT GLOB '*[^0-9]*'
@@ -123,7 +126,8 @@ export function getWorkStateEntries(
     ORDER BY created_at_epoch, COALESCE(origin_device_id, ?), COALESCE(CAST(origin_local_id AS INTEGER), id)
   `);
   try {
-    const rows = statement.all(...projects, ...(listName === undefined ? [] : [listName]), localDeviceId) as Array<Omit<WorkStateEntry, 'fields'> & { fields: string }>;
+    const rows = statement.all(...projects, ...(listName === undefined ? [] : [listName]),
+      ...(visibleToRoute === undefined ? [] : [visibleToRoute]), localDeviceId) as Array<Omit<WorkStateEntry, 'fields'> & { fields: string }>;
     return rows.map(row => ({ ...row, fields: JSON.parse(row.fields) as WorkStateFields }));
   } finally {
     statement.finalize();

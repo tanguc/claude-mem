@@ -33,7 +33,7 @@ export interface ContextReadMethods {
     result: ContextReadResult;
   };
   readKeys: { input: { projects: string[] }; result: string[] };
-  workState: { input: { projects: string[]; localDeviceId: string }; result: WorkStateEntry[] };
+  workState: { input: { projects: string[]; localDeviceId: string; observerRoute: string | null }; result: WorkStateEntry[] };
   hasObservations: { input: { projects: string[]; platformSource?: string }; result: boolean };
   projectsForCwd: { input: { cwd: string }; result: string[] };
   searchObservations: { input: { query: string | undefined; options: SearchOptions }; result: ObservationSearchResult[] };

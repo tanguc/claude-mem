@@ -100,8 +100,8 @@ export class ContextReadWorkerClient {
     return this.request('readKeys', { projects });
   }
 
-  async workState(projects: string[], localDeviceId = ''): Promise<WorkStateEntry[]> {
-    return this.request('workState', { projects, localDeviceId });
+  async workState(projects: string[], localDeviceId = '', observerRoute: string | null = null): Promise<WorkStateEntry[]> {
+    return this.request('workState', { projects, localDeviceId, observerRoute });
   }
 
   async hasObservations(projects: string[], platformSource?: string): Promise<boolean> {

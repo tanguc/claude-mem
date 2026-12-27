@@ -160,6 +160,8 @@ export const memorySearchHandler: EventHandler = {
       params.set('limit', '8');
       params.set('type', 'observations');
       params.set('format', 'json');
+      params.set('unasked', 'true');
+      if (input.sessionId) params.set('contentSessionId', input.sessionId);
       // Keep the lookup on the calling harness's rows; the opt-out is the same
       // cross-harness hand-off switch the other context paths honour.
       if (input.platform && settings.CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES !== 'true') {

@@ -397,7 +397,7 @@ export async function updateFolderClaudeMdFiles(
     let response: Response;
     try {
       response = await workerHttpRequest(
-        `/api/search/by-file?filePath=${encodeURIComponent(folderPath)}&limit=${limit}&project=${encodeURIComponent(project)}&isFolder=true`
+        `/api/search/by-file?filePath=${encodeURIComponent(folderPath)}&limit=${limit}&project=${encodeURIComponent(project)}&isFolder=true&unasked=true`
       );
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);

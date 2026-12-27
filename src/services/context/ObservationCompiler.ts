@@ -7,6 +7,7 @@ import { stripMemoryTags } from '../../utils/tag-stripping.js';
 import { findLastJsonlEntryBackward } from '../../shared/transcript-parser.js';
 import { CLAUDE_CONFIG_DIR } from '../../shared/paths.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
+import { visibleToRouteSql } from '../../shared/observer-route-visibility.js';
 import { mainAgentRowSql } from '../../shared/subagent-predicate.js';
 import { poolSize, rankByStrength } from '../reinforcement/rank.js';
 import type {
@@ -81,7 +82,8 @@ export function queryObservationsMulti(
   db: DatabaseOwner,
   projects: string[],
   config: ContextConfig,
-  platformSource?: string
+  platformSource?: string,
+  observerRoute: string | null = null
 ): LocalObservation[] {
   // Opt-in ACT-R ranking (CLAUDE_MEM_REINFORCE_ALPHA > 0): fetch a wider
   // recency pool and let re-confirmed older observations climb into the
@@ -91,6 +93,7 @@ export function queryObservationsMulti(
   const pool = queryObservationsNewest(db, config, {
     limit: poolSize(config.totalObservationCount, alpha),
     platformSource,
+    observerRoute,
     projects,
     excludeSubagents: config.mainAgentOnly,
     withReinforcementDates: alpha > 0,
@@ -117,6 +120,8 @@ export function queryObservationsNewest(
   options: {
     limit: number;
     platformSource?: string;
+    /** The reading session's observer route; without one, routed sessions' notes stay out. */
+    observerRoute?: string | null;
     projects?: string[];
     includeManualSaves?: boolean;
     excludeSubagents?: boolean;
@@ -155,6 +160,7 @@ export function queryObservationsNewest(
   // Match the keyword reader: legacy concepts can be plain or JSON strings.
   // Normalize before json_each so malformed JSON cannot fail the whole query.
   const filterSql = `(? IS NULL OR s.platform_source = ?)
+      AND ${visibleToRouteSql('s')}
       ${agentFilter}
       AND (${manualClause} (
         type IN (${typePlaceholders})
@@ -166,6 +172,7 @@ export function queryObservationsNewest(
   const filterParams = [
     options.platformSource ?? null,
     options.platformSource ?? null,
+    options.observerRoute ?? null,
     ...typeArray,
     ...conceptArray,
   ];
@@ -235,28 +242,29 @@ export function querySummariesMulti(
   db: DatabaseOwner,
   projects: string[],
   config: ContextConfig,
-  platformSource?: string
+  platformSource?: string,
+  observerRoute: string | null = null
 ): LocalSessionSummary[] {
   if (projects.length === 0) return [];
   const limit = config.sessionCount + SUMMARY_LOOKAHEAD;
   if (projects.length > PROJECT_KEYS_PER_QUERY) {
     const batches: LocalSessionSummary[][] = [];
     for (let offset = 0; offset < projects.length; offset += PROJECT_KEYS_PER_QUERY) {
-      batches.push(querySummariesMulti(db, projects.slice(offset, offset + PROJECT_KEYS_PER_QUERY), config, platformSource));
+      batches.push(querySummariesMulti(db, projects.slice(offset, offset + PROJECT_KEYS_PER_QUERY), config, platformSource, observerRoute));
     }
     return newestUniqueRows(batches, limit);
   }
-  const platformParams = [platformSource ?? null, platformSource ?? null];
+  const sessionParams = [platformSource ?? null, platformSource ?? null, observerRoute];
 
   const winnersSql = newestIdsPerProjectKeySql('ss', projects.length, keyPredicate => `
       SELECT ss.id, ss.created_at_epoch
       FROM session_summaries ss
       LEFT JOIN sdk_sessions s ON ss.memory_session_id = s.memory_session_id
-      WHERE ${keyPredicate} AND (? IS NULL OR s.platform_source = ?)
+      WHERE ${keyPredicate} AND (? IS NULL OR s.platform_source = ?) AND ${visibleToRouteSql('s')}
       ORDER BY ss.created_at_epoch DESC, ss.id DESC
       LIMIT ?`);
   const perKeyParams = PROJECT_KEY_COLUMNS.flatMap(() =>
-    projects.flatMap(project => [project, ...platformParams, limit]));
+    projects.flatMap(project => [project, ...sessionParams, limit]));
 
   const statement = db.db.prepare(`
     SELECT

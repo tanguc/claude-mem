@@ -3,12 +3,13 @@ import { Database } from 'bun:sqlite';
 import { projectReadKeys, projectScopeSql } from '../project-read-keys.js';
 import type { ObservationRecord } from '../../../types/database.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource } from '../../../shared/platform-source.js';
+import { visibleToRouteSql } from '../../../shared/observer-route-visibility.js';
 import { logger } from '../../../utils/logger.js';
 
 export function getObservationsByFilePath(
   db: Database,
   filePath: string | string[],
-  options?: { projects?: string[]; limit?: number; platformSource?: string }
+  options?: { projects?: string[]; limit?: number; platformSource?: string; observerRoute?: string | null }
 ): ObservationRecord[] {
   const rawLimit = options?.limit;
   const limit = Number.isInteger(rawLimit) && (rawLimit as number) > 0
@@ -45,7 +46,7 @@ export function getObservationsByFilePath(
 
   const pathPlaceholders = candidatePaths.map(() => '?').join(',');
   // The path is bound once: observation_files indexes both files_read and files_modified.
-  const params: (string | number)[] = [...candidatePaths];
+  const params: (string | number | null)[] = [...candidatePaths];
 
   let projectClause = '';
   if (options?.projects?.length) {
@@ -61,11 +62,11 @@ export function getObservationsByFilePath(
     params.push(normalizePlatformSource(options.platformSource));
   }
 
-  params.push(limit);
+  params.push(options?.observerRoute ?? null, limit);
 
   // observation_files holds one row per path an observation reads or modifies,
   // so this is an index seek on the primary key instead of json_each over every
-  // observation. The LEFT JOIN to sdk_sessions stays only for the platform filter.
+  // observation. The LEFT JOIN to sdk_sessions is for the platform and route filters.
   const stmt = db.prepare(`
     SELECT DISTINCT o.*
     FROM observation_files f
@@ -74,6 +75,7 @@ export function getObservationsByFilePath(
     WHERE f.path IN (${pathPlaceholders})
     ${projectClause}
     ${platformClause}
+    AND ${visibleToRouteSql('s')}
     ORDER BY o.created_at_epoch DESC, o.id DESC
     LIMIT ?
   `);

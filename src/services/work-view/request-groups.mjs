@@ -34,6 +34,7 @@ import { isOwnerDismissedArea, isPlaceableArea, OTHER_FOCUS_AREA_ID, PROPOSAL_KI
 import { beforeSharedFileWrite } from './shared-file-hooks.mjs';
 import { isClosedWorkStateStatus } from './work-state-status.mjs';
 import { writeJsonFileAtomic } from '../../shared/atomic-json.js';
+import { unroutedSessionSql } from '../../shared/observer-route-visibility.js';
 
 const DATA_DIR = process.env.CLAUDE_MEM_DATA_DIR || join(homedir(), '.claude-mem');
 export const LEDGER_DIR = join(DATA_DIR, 'work-view');
@@ -76,17 +77,19 @@ function queryInChunks(database, values, sqlFor, parametersFor = (chunk) => chun
 // Pass sinceEpoch for a time window, or conversationKeys for specific conversations.
 // fullAsks returns every qualifying ask untruncated (for `show`); listings stay short.
 // Grouping needs the recent window; ordinary candidate listings keep the opening one.
+// Every candidate may reach My Work's models, so sessions on an observer route (CLAUDE_MEM_OBSERVER_ROUTES) are none.
 // excludedPromptIds: hook-recorded prompts the setup scan found an agent wrote (agent-written-prompts.json).
 export function readCandidates(database, { sinceEpoch = 0, conversationKeys = null, fullAsks = false, recentAsks = false, excludedPromptIds = null }) {
   const columns = 'SELECT id, platform_source, content_session_id, project, user_prompt, started_at_epoch FROM sdk_sessions';
+  const unrouted = unroutedSessionSql(database, 'sdk_sessions');
   const pairs = conversationKeys?.map((key) => JSON.parse(key).slice(1));
   const stored = pairs
-    ? queryInChunks(database, pairs, (chunk) => `${columns} WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => '(?, ?)').join(',')})`, (chunk) => chunk.flat(), 250)
+    ? queryInChunks(database, pairs, (chunk) => `${columns} WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => '(?, ?)').join(',')}) AND ${unrouted}`, (chunk) => chunk.flat(), 250)
     // Any recent activity counts: a new start, prompt, observation or recorded tool use (a commit, a push, a work-state write).
-    : database.prepare(`${columns} WHERE started_at_epoch >= ?
+    : database.prepare(`${columns} WHERE ${unrouted} AND (started_at_epoch >= ?
         OR id IN (SELECT DISTINCT session_db_id FROM user_prompts WHERE created_at_epoch >= ?)
         OR id IN (SELECT DISTINCT session_db_id FROM tool_uses WHERE created_at_epoch >= ?)
-        OR memory_session_id IN (SELECT DISTINCT memory_session_id FROM observations WHERE created_at_epoch >= ?)`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
+        OR memory_session_id IN (SELECT DISTINCT memory_session_id FROM observations WHERE created_at_epoch >= ?))`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
   if (!stored.length) return [];
   // A session started from an agent scratch folder takes the repo its tool calls touched.
   const sessions = withDerivedProjects(database, stored);
@@ -1199,7 +1202,7 @@ export function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now
       // The conversations' own observations (only the new ones when amending), so a reviewer without memory tools has the evidence.
       const observations = db().prepare(`SELECT o.id, o.type, o.title, o.subtitle, o.created_at_epoch FROM observations o
         JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
-        WHERE s.platform_source = ? AND s.content_session_id = ? AND o.created_at_epoch > ? ORDER BY o.created_at_epoch, o.id`);
+        WHERE s.platform_source = ? AND s.content_session_id = ? AND o.created_at_epoch > ? AND ${unroutedSessionSql(db(), 's')} ORDER BY o.created_at_epoch, o.id`);
       const conversations = details.conversations.map((conversation) => {
         const [, platform, sessionId] = JSON.parse(conversation.conversationKey);
         return {

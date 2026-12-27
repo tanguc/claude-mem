@@ -60,7 +60,7 @@ async function execute(request: ContextReadRequest): Promise<unknown> {
       return readDatabase(db => projectReadKeys(db, request.input.projects));
     case 'workState':
       return readDatabase(db => scopeWorkStateEntries(
-        getWorkStateEntries(db, projectReadKeys(db, request.input.projects), undefined, request.input.localDeviceId),
+        getWorkStateEntries(db, projectReadKeys(db, request.input.projects), undefined, request.input.localDeviceId, request.input.observerRoute),
         request.input.projects,
       ));
     case 'hasObservations':

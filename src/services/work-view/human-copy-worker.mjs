@@ -190,6 +190,11 @@ export class HumanCopyWorker {
     const configured = providerIsAvailable(this.provider);
     const explicitlyOff = providerIsOff(this.provider);
     const requests = (view.humanRequests || []).map(request => {
+      // Work of a session on an observer route is shown as recorded and never sent to this model.
+      if (request.routed) {
+        this.pending.delete(request.id);
+        return { ...request, humanCopy: { state: 'unavailable' } };
+      }
       let input, fingerprint;
       try { input = createHumanCopyInput(request); fingerprint = humanCopyFingerprint(input); }
       catch { return { ...request, humanCopy: { state: 'unavailable' } }; }

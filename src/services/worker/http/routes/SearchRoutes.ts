@@ -197,10 +197,15 @@ export class SearchRoutes extends BaseRouteHandler {
     return false;
   }
 
-  private async readWorkStateEntries(projects: string[]): Promise<WorkStateEntry[]> {
+  private async readWorkStateEntries(projects: string[], observerRoute: string | null): Promise<WorkStateEntry[]> {
     const store = this.searchManager.getSessionStore();
-    if (this.contextReader) return this.contextReader.workState(projects, store.getLocalSyncDeviceId());
-    return store.getWorkStateEntries(projects);
+    if (this.contextReader) return this.contextReader.workState(projects, store.getLocalSyncDeviceId(), observerRoute);
+    return store.getWorkStateEntries(projects, undefined, observerRoute);
+  }
+
+  private observerRouteOfAsker(contentSessionId: unknown, platformSource?: string): string | null {
+    const sessionId = SearchRoutes.firstString(contentSessionId);
+    return sessionId ? this.searchManager.getSessionStore().getObserverRouteOf(sessionId, platformSource) : null;
   }
 
   setupRoutes(app: express.Application): void {
@@ -453,6 +458,9 @@ export class SearchRoutes extends BaseRouteHandler {
     const reserveChars = Number.isFinite(rawReserve)
       ? Math.min(CONTEXT_OUTPUT_LIMIT, Math.max(0, Math.floor(rawReserve))) : 0;
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+    // The hook names the route it read from this start's signals: the session
+    // may have no row yet. Without one, routed sessions' memory stays out.
+    const observerRoute = SearchRoutes.firstString(req.query.observerRoute)?.trim() || null;
 
     if (!projectsParam) {
       this.badRequest(res, 'Project(s) parameter is required');
@@ -480,7 +488,7 @@ export class SearchRoutes extends BaseRouteHandler {
     const renderSequenceAtStart = this.contextCache?.beginRenderSequence?.();
     let rendered: ContextInjectRender;
     try {
-      rendered = await this.renderContextInjectBody({ projects, platformSource, forHuman, full, cwd: hostCwd || undefined, sessionId: hostSessionId, includePriorMessage: showLastMessage, reserveChars });
+      rendered = await this.renderContextInjectBody({ projects, platformSource, forHuman, full, cwd: hostCwd || undefined, sessionId: hostSessionId, includePriorMessage: showLastMessage, reserveChars, observerRoute });
     } catch (error) {
       const normalizedError = error instanceof Error ? error : new Error(String(error));
       // context_injected is HOOK-level (no sessionDbId in scope) → null key,
@@ -516,11 +524,12 @@ export class SearchRoutes extends BaseRouteHandler {
     // chosen for this session: its variant is warmed instead, without a reply.
     // A per-session notice reserve must not replace the normal cache variant,
     // but still learns and warms that variant for later offline sessions.
+    // Nor may a routed session's answer, which holds notes only its route may read.
     const respondedAtEpochMs = Date.now();
     if (!full && this.contextCache) {
       try {
         const keys = contextCacheKeys(projects, platformSource, forHuman, hostCwd || undefined);
-        if (showLastMessage || reserveChars > 0) {
+        if (showLastMessage || reserveChars > 0 || observerRoute) {
           await this.contextCache.warmVariant(keys, rendered.readKeys);
         } else {
           await this.contextCache.recordLiveRender(
@@ -579,6 +588,8 @@ export class SearchRoutes extends BaseRouteHandler {
     /** "Include last message" for this render; false for any block that may be cached. */
     includePriorMessage: boolean;
     reserveChars?: number;
+    /** The asking session's observer route; never set for a block that may be cached. */
+    observerRoute?: string | null;
   }): Promise<ContextInjectRender> {
     const { projects, platformSource, forHuman, full } = request;
     // Health banners change with time, and a prior reply is chosen for the
@@ -597,7 +608,7 @@ export class SearchRoutes extends BaseRouteHandler {
     );
     const workStateSection = forHuman || !workStateEnabled
       ? ''
-      : buildWorkStateContextSection(await this.readWorkStateEntries(projects), 'placeholders');
+      : buildWorkStateContextSection(await this.readWorkStateEntries(projects, request.observerRoute ?? null), 'placeholders');
     const withWorkState = (text: string): string =>
       workStateSection && text ? `${workStateSection}\n\n${text}` : workStateSection || text;
 
@@ -638,6 +649,7 @@ export class SearchRoutes extends BaseRouteHandler {
       cwd: cwd,
       projects: projects,
       ...(platformSource ? { platformSource } : {}),
+      observerRoute: request.observerRoute ?? null,
       full,
       workStateSection,
       // Room for what the hook adds ahead of this body once the install is in
@@ -689,6 +701,7 @@ export class SearchRoutes extends BaseRouteHandler {
         limit: String(limit),
         format: 'json',
         ...(platformSource ? { platformSource } : {}),
+        visibleToRoute: this.observerRouteOfAsker(req.body?.contentSessionId, platformSource),
       });
     } catch (error) {
       const normalizedError = error instanceof Error ? error : new Error(String(error));
@@ -732,9 +745,15 @@ export class SearchRoutes extends BaseRouteHandler {
    * (from the query or a header) and `projects` parsed into a list.
    */
   private searchArgsFromRequest(req: Request): Record<string, any> {
-    const searchArgs: Record<string, any> = { ...(req.query as Record<string, any>) };
+    const { unasked, ...searchArgs }: Record<string, any> = { ...(req.query as Record<string, any>) };
     SearchRoutes.assertValidDateBounds(searchArgs);
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+    // Sent by claude-mem itself (the native memory lookup hook, folder CLAUDE.md
+    // files), not by somebody who searches: what other routes wrote stays out.
+    if (unasked === 'true') {
+      searchArgs.visibleToRoute = this.observerRouteOfAsker(searchArgs.contentSessionId, platformSource);
+      delete searchArgs.contentSessionId;
+    }
     if (platformSource) {
       searchArgs.platformSource = platformSource;
     }

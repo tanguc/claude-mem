@@ -151,13 +151,13 @@ describe('mergeIndexObservations', () => {
 describe('queryObservationsNewest manual saves', () => {
   function seedDb(): Database {
     const db = new Database(':memory:');
-    db.run(`CREATE TABLE sdk_sessions (memory_session_id TEXT, platform_source TEXT, content_session_id TEXT)`);
+    db.run(`CREATE TABLE sdk_sessions (memory_session_id TEXT, platform_source TEXT, content_session_id TEXT, observer_route TEXT)`);
     db.run(`CREATE TABLE observations (
       id INTEGER PRIMARY KEY, memory_session_id TEXT, type TEXT, title TEXT, subtitle TEXT,
       narrative TEXT, facts TEXT, concepts TEXT, files_read TEXT, files_modified TEXT,
       discovery_tokens INTEGER, created_at TEXT, created_at_epoch INTEGER, project TEXT,
       merged_into_project TEXT)`);
-    db.run(`INSERT INTO sdk_sessions VALUES ('manual-seat', 'claude', 'manual-host'), ('sdk-1', 'claude', 'observed-host')`);
+    db.run(`INSERT INTO sdk_sessions VALUES ('manual-seat', 'claude', 'manual-host', NULL), ('sdk-1', 'claude', 'observed-host', NULL)`);
     const insert = db.prepare(`INSERT INTO observations
       (id, memory_session_id, type, title, concepts, created_at, created_at_epoch, project)
       VALUES (?, ?, ?, ?, ?, '', ?, ?)`);
@@ -345,12 +345,12 @@ describe('refreshSeatIndex live write', () => {
       });
       const db = new Database(':memory:');
       try {
-        db.exec(`CREATE TABLE sdk_sessions (memory_session_id TEXT, platform_source TEXT, content_session_id TEXT);
+        db.exec(`CREATE TABLE sdk_sessions (memory_session_id TEXT, platform_source TEXT, content_session_id TEXT, observer_route TEXT);
           CREATE TABLE observations (
             id INTEGER PRIMARY KEY, memory_session_id TEXT, type TEXT, title TEXT, subtitle TEXT,
             narrative TEXT, facts TEXT, concepts TEXT, files_read TEXT, files_modified TEXT,
             discovery_tokens INTEGER, created_at TEXT, created_at_epoch INTEGER, project TEXT, merged_into_project TEXT);
-          INSERT INTO sdk_sessions VALUES ('sdk-seat', 'grok-bot', 'native-seat');`);
+          INSERT INTO sdk_sessions VALUES ('sdk-seat', 'grok-bot', 'native-seat', NULL);`);
         const insert = db.prepare(`INSERT INTO observations
           (id, memory_session_id, type, title, concepts, created_at, created_at_epoch, project)
           VALUES (?, 'sdk-seat', 'discovery', ?, '["how-it-works"]', ?, ?, ?)`);

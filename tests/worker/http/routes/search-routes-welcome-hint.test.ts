@@ -452,7 +452,7 @@ describe('SearchRoutes Welcome Hint', () => {
       handler({ query: { projects: '/path/parent,/path/worktree' } } as unknown as Request, res as unknown as Response);
       await new Promise(resolve => setImmediate(resolve));
 
-      expect(workStateEntriesStub).toHaveBeenCalledWith(['/path/parent', '/path/worktree']);
+      expect(workStateEntriesStub).toHaveBeenCalledWith(['/path/parent', '/path/worktree'], undefined, null);
       // The renderer puts the section under its header, above the timeline, so
       // the route no longer glues it on top or reserves room for it.
       expect((res.send as any).mock.calls[0][0]).toBe('CONTEXT_FROM_GENERATOR');

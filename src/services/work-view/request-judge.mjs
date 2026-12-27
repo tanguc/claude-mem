@@ -16,6 +16,7 @@ import { buildKeyPool } from '../../shared/api-key-pool.js';
 import { getCredential } from '../../shared/EnvManager.js';
 import { isCmemGatewayUrl, isKeyAllowedForEndpoint } from '../../shared/cmem-gateway.js';
 import { isOpenRouterApiUrl, resolveOpenRouterChatCompletionsUrl } from '../../shared/openrouter-base-url.js';
+import { unroutedSessionSql } from '../../shared/observer-route-visibility.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { applyDecisions, groupIdFor, groupingInput, LEDGER_DIR, placeholderTitleFromAsk, readCandidates, readLedger, writeJsonAtomic } from './request-groups.mjs';
@@ -67,7 +68,7 @@ const clean = (text) => String(text ?? '').split('# Attached files')[0].replace(
 /** Reads one conversation's context as Jev was measured with it, cached per key for the run. `project`
  * and `startedAt` come from the caller's candidate (readCandidates) so the worktree is the derived one. */
 export function contextReader(database) {
-  const sessions = database.prepare('SELECT id, memory_session_id FROM sdk_sessions WHERE platform_source = ? AND content_session_id = ? ORDER BY id');
+  const sessions = database.prepare(`SELECT id, memory_session_id FROM sdk_sessions WHERE platform_source = ? AND content_session_id = ? AND ${unroutedSessionSql(database, 'sdk_sessions')} ORDER BY id`);
   const cache = new Map();
   return (conversationKey, { project = null, startedAt = null } = {}) => {
     if (cache.has(conversationKey)) return cache.get(conversationKey);

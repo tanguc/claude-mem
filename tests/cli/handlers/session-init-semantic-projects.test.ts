@@ -58,8 +58,8 @@ describe('sessionInitHandler semantic injection reads every key of the checkout 
         platform: 'claude-code',
         prompt: 'How did we wire the retry budget for the importer last week?',
       });
-      const summary = semanticBodies.map(body => [body.project, body.projects, body.format]);
-      const expected = [['acme/api', ['api', 'acme/api'], 'index']];
+      const summary = semanticBodies.map(body => [body.project, body.projects, body.format, body.contentSessionId]);
+      const expected = [['acme/api', ['api', 'acme/api'], 'index', 'semantic-projects']];
       if (JSON.stringify(summary) !== JSON.stringify(expected)) {
         throw new Error('semantic bodies mismatch: ' + JSON.stringify(summary));
       }

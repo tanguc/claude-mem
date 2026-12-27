@@ -60,6 +60,7 @@ import {
 } from './dedup-store.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource, sortPlatformSources } from '../../shared/platform-source.js';
 import { isSubagentEvent } from '../../shared/subagent-predicate.js';
+import { visibleToRouteSql } from '../../shared/observer-route-visibility.js';
 import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
 import { normalizeStoredPromptText, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
@@ -3562,9 +3563,10 @@ export class SessionStore {
     return this.localSyncDeviceId;
   }
 
-  getWorkStateEntries(projects: string[], listName?: string): WorkStateEntry[] {
+  /** `visibleToRoute` (null included) keeps out what sessions of other observer routes wrote; absent reads everything. */
+  getWorkStateEntries(projects: string[], listName?: string, visibleToRoute?: string | null): WorkStateEntry[] {
     return scopeWorkStateEntries(
-      getWorkStateEntriesRows(this.db, this.getProjectReadKeys(projects), listName, this.localSyncDeviceId),
+      getWorkStateEntriesRows(this.db, this.getProjectReadKeys(projects), listName, this.localSyncDeviceId, visibleToRoute),
       projects,
     );
   }
@@ -3575,11 +3577,11 @@ export class SessionStore {
 
   getObservationsByIds(
     ids: number[],
-    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; projects?: string[]; platformSource?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
+    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; projects?: string[]; platformSource?: string; visibleToRoute?: string | null; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
   ): ObservationSearchResult[] {
     if (ids.length === 0) return [];
 
-    const { orderBy = 'date_desc', platformSource, type, concepts, files } = options;
+    const { orderBy = 'date_desc', platformSource, visibleToRoute, type, concepts, files } = options;
     const limit = positiveIntegerRowLimit(options.limit);
     const projects = scopedProjects(options);
     const preserveIdOrder = orderBy === 'relevance';
@@ -3601,6 +3603,11 @@ export class SessionStore {
     if (platformSource) {
       additionalConditions.push(`COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`);
       params.push(normalizePlatformSource(platformSource));
+    }
+
+    if (visibleToRoute !== undefined) {
+      additionalConditions.push(visibleToRouteSql('s'));
+      params.push(visibleToRoute);
     }
 
     if (type) {
@@ -3852,6 +3859,28 @@ export class SessionStore {
 
   setSessionObserverRoute(sessionDbId: number, route: string): void {
     this.db.prepare('UPDATE sdk_sessions SET observer_route = ? WHERE id = ?').run(route, sessionDbId);
+  }
+
+  /** The observer route of the host session that asks for context, or null when it has none or is unknown. */
+  getObserverRouteOf(contentSessionId: string | undefined, platformSource?: string): string | null {
+    if (!contentSessionId) return null;
+    const row = this.db.prepare(`
+      SELECT observer_route FROM sdk_sessions
+      WHERE content_session_id = ? AND (? IS NULL OR platform_source = ?) AND observer_route IS NOT NULL
+      LIMIT 1
+    `).get(contentSessionId, platformSource ?? null, platformSource ?? null) as { observer_route: string } | null;
+    return row?.observer_route ?? null;
+  }
+
+  /** Which of these sessions (memory or host ids) belong to an observer route. */
+  findRoutedSessionIds(sessionIds: string[]): Set<string> {
+    const ids = JSON.stringify(sessionIds);
+    const rows = this.db.prepare(`
+      SELECT memory_session_id, content_session_id FROM sdk_sessions
+      WHERE NOT ${visibleToRouteSql('sdk_sessions', 'NULL')}
+        AND (memory_session_id IN (SELECT value FROM json_each(?)) OR content_session_id IN (SELECT value FROM json_each(?)))
+    `).all(ids, ids) as Array<{ memory_session_id: string | null; content_session_id: string }>;
+    return new Set(rows.flatMap(row => [row.content_session_id, ...(row.memory_session_id ? [row.memory_session_id] : [])]));
   }
 
   getSdkSessionsBySessionIds(memorySessionIds: string[], promptIds: number[] = []): {

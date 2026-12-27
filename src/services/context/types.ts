@@ -7,6 +7,8 @@ export interface ContextInput {
   source?: "startup" | "resume" | "clear" | "compact";
   projects?: string[];
   platformSource?: string;
+  /** The reading session's observer route (sdk_sessions.observer_route); null or absent renders normal notes only. */
+  observerRoute?: string | null;
   full?: boolean;
   /**
    * Set false to build the context without the observer-health outage banner.

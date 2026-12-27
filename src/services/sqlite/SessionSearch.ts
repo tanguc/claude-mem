@@ -14,6 +14,7 @@ import {
   DateRange,
   ObservationRow
 } from './types.js';
+import { rowVisibleToRouteSql } from '../../shared/observer-route-visibility.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource } from '../../shared/platform-source.js';
 import { resolveDateBound } from '../../shared/date-bounds.js';
 import {
@@ -361,6 +362,11 @@ export class SessionSearch {
         `COALESCE(NULLIF((SELECT s2.platform_source FROM sdk_sessions s2 WHERE s2.memory_session_id = ${tableAlias}.memory_session_id), ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`
       );
       params.push(normalizePlatformSource(filters.platformSource));
+    }
+
+    if (filters.visibleToRoute !== undefined) {
+      conditions.push(rowVisibleToRouteSql(tableAlias));
+      params.push(filters.visibleToRoute);
     }
 
     if (filters.type) {
@@ -1101,6 +1107,11 @@ export class SessionSearch {
         `COALESCE(NULLIF((SELECT s2.platform_source FROM sdk_sessions s2 WHERE s2.memory_session_id = s.memory_session_id), ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`
       );
       sessionParams.push(normalizePlatformSource(sessionFilters.platformSource));
+    }
+
+    if (sessionFilters.visibleToRoute !== undefined) {
+      baseConditions.push(rowVisibleToRouteSql('s'));
+      sessionParams.push(sessionFilters.visibleToRoute);
     }
 
     if (sessionFilters.dateRange) {

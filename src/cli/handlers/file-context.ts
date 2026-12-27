@@ -570,6 +570,7 @@ async function lookupFileObservationHistory(
     }
   }
   queryParams.set('limit', String(FETCH_LOOKAHEAD_LIMIT));
+  if (input.sessionId) queryParams.set('contentSessionId', input.sessionId);
   // Keep the lookup on the calling harness's rows; the opt-out is the same
   // cross-harness hand-off switch the other context paths honour.
   if (input.platform && loadFromFileOnce().CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES !== 'true') {

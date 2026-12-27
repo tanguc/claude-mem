@@ -14,6 +14,7 @@ import { execSync } from 'child_process';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
 import { formatTime, groupByDate, parseJsonArray } from '../shared/timeline-formatting.js';
 import { isDirectChild, normalizePath } from '../shared/path-utils.js';
+import { rowVisibleToRouteSql, storesObserverRoutes } from '../shared/observer-route-visibility.js';
 import { logger } from '../utils/logger.js';
 import { getProjectContext } from '../utils/project-name.js';
 import { replaceTaggedContent } from '../utils/claude-md-utils.js';
@@ -247,7 +248,7 @@ function findObservationsByFolders(
   const statement = db.prepare(`
     SELECT o.*
     FROM observations o
-    WHERE o.project COLLATE NOCASE = ?
+    WHERE o.project COLLATE NOCASE = ?${storesObserverRoutes(db) ? ` AND ${rowVisibleToRouteSql('o', 'NULL')}` : ''}
     ORDER BY o.created_at_epoch DESC
   `);
   // Folders whose page is not full yet. The scan stops when it reaches 0, as

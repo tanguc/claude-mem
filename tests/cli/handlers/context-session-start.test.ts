@@ -57,6 +57,7 @@ let providerBySource = '';
 let quotaFallbackProvider = '';
 let proFallbackAt = '';
 let openRouterBaseUrl = '';
+let observerRoutes = '';
 let staleReason: string | null = null;
 let workerContext = 'context from worker';
 /** What the worker gives the model, when it differs from the terminal render (the `colors=true` request); null when the same. */
@@ -81,6 +82,7 @@ mock.module('../../../src/shared/hook-settings.js', () => ({
     CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: quotaFallbackProvider,
     CLAUDE_MEM_PRO_FALLBACK_AT: proFallbackAt,
     CLAUDE_MEM_OPENROUTER_BASE_URL: openRouterBaseUrl,
+    CLAUDE_MEM_OBSERVER_ROUTES: observerRoutes,
   }),
 }));
 
@@ -131,6 +133,7 @@ beforeEach(() => {
   quotaFallbackProvider = '';
   proFallbackAt = '';
   openRouterBaseUrl = '';
+  observerRoutes = '';
   staleReason = null;
   workerContext = 'context from worker';
   workerModelContext = null;
@@ -197,6 +200,46 @@ describe('contextHandler SessionStart path', () => {
       expect(projectsOf(injectUrl())).toBe('other-project,third-project,parent-project,repo-project');
     } finally { contextProjects = 'current'; }
   });
+  describe('observer routes', () => {
+    const keys = contextCacheKeys(['parent-project', 'repo-project'], 'claude', false, '/tmp/repo');
+    const injected = () => calls.map(call => String(call[0])).filter(url => url.startsWith('/api/context/inject'));
+    const run = async (sessionId: string, extra: Record<string, unknown> = {}) => {
+      const { contextHandler } = await import('../../../src/cli/handlers/context.js');
+      calls.length = 0;
+      return (await contextHandler.execute({ sessionId, cwd: '/tmp/repo', platform: 'claude-code', ...extra })).hookSpecificOutput?.additionalContext;
+    };
+    beforeEach(() => {
+      observerRoutes = JSON.stringify([
+        { name: 'lab', session_models: ['lab/*'], endpoints: [{ name: 'local', base_url: 'http://127.0.0.1:1/v1', model: 'example-model', key: 'none' }] },
+      ]);
+      writeContextCache(keys, 'CACHED FOR EVERY SESSION', Date.now());
+    });
+    afterEach(() => {
+      delete process.env.CLAUDE_MEM_OBSERVER_ROUTE;
+      rmSync(contextCacheDir(), { recursive: true, force: true });
+    });
+
+    it('a session that matches a route asks the worker live and names the route', async () => {
+      expect(await run('route-by-model', { model: 'lab/one' })).toContain('context from worker');
+      expect(injected()).toHaveLength(1);
+      expect(injected()[0]).toContain('&observerRoute=lab');
+      process.env.CLAUDE_MEM_OBSERVER_ROUTE = 'lab';
+      expect(await run('route-by-flag')).toContain('context from worker');
+      expect(injected()[0]).toContain('&observerRoute=lab');
+    });
+
+    it('falls back to the shared block, which holds normal notes, when the worker cannot answer', async () => {
+      workerContext = { continue: true, reason: 'worker_unreachable' } as unknown as string;
+      expect(await run('route-worker-down', { model: 'lab/one' })).toContain('CACHED FOR EVERY SESSION');
+    });
+
+    it('a session no route is known for reads the shared block as before', async () => {
+      expect(await run('route-unknown')).toContain('CACHED FOR EVERY SESSION');
+      expect(await run('route-other-model', { model: 'other/one' })).toContain('CACHED FOR EVERY SESSION');
+      expect(injected()).toEqual([]);
+    });
+  });
+
   describe('CLAUDE_MEM_CONTEXT_PROJECTS=all', () => {
     const injectedProjects = () => {
       const url = String(calls.filter(call => String(call[0]).startsWith('/api/context/inject')).at(-1)?.[0]);

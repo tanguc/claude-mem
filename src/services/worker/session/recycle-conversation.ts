@@ -49,6 +49,7 @@ export async function loadSessionStartContext(
       cwd: cwd ?? process.cwd(),
       projects: [session.project],
       platformSource: session.platformSource,
+      observerRoute: session.observerRoute,
       source: 'compact',
       // This briefing is read by the observer, not by a user. The outage banner
       // ends with an instruction addressed to the primary assistant, and a

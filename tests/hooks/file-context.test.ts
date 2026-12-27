@@ -654,6 +654,7 @@ describe('PreToolUse memory lookups carry the calling platform source', () => {
     expect(workerFallbackCalls).toHaveLength(1);
     expect(workerFallbackCalls[0].url).toStartWith('/api/search?');
     expect(workerFallbackCalls[0].url).toContain('platformSource=codex');
+    expect(workerFallbackCalls[0].url).toContain(`unasked=true&contentSessionId=${inputFor('Read').sessionId}`);
   });
 
   it('scopes the by-file worker request to the calling harness', async () => {
@@ -662,6 +663,7 @@ describe('PreToolUse memory lookups carry the calling platform source', () => {
     expect(workerFallbackCalls).toHaveLength(1);
     expect(workerFallbackCalls[0].url).toStartWith('/api/observations/by-file?');
     expect(workerFallbackCalls[0].url).toContain('platformSource=codex');
+    expect(workerFallbackCalls[0].url).toContain(`contentSessionId=${inputFor('Read').sessionId}`);
   });
 
   it('omits the platform source from both requests when the cross-harness hand-off is enabled', async () => {

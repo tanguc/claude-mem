@@ -97,7 +97,14 @@ Choose **Codex (uses your ChatGPT subscription)** as the quota fallback to run t
 - A session that matched stays on its route, also after a model change or a worker restart. Removing the route from the setting leaves that session's work waiting.
 - A route that is malformed holds back the sessions it matches. If its globs cannot be read, or the setting is not valid JSON, it holds back every session no earlier route took. `npx claude-mem doctor` shows the reason.
 
-Routes choose who writes the memory. What is written lands in the same database as everything else, so session-start context, search and My Work can show it to other sessions and models.
+What a routed session leaves behind lands in the same database as everything else, but other models do not receive it unasked:
+
+- Session-start context, the notes shown when a file is read, semantic injection, the index added beside a native memory lookup and folder `CLAUDE.md` files leave it out. A session on a route sees the normal notes and those of its own route, and so does that route's observer.
+- At session start the route is read from the session's environment, its project and its model when that is known already. A session that only matches later starts with the normal notes.
+- My Work lists routed sessions but leaves them out of grouping, reviews, goals, labels and card text. Once one routed session is stored, its refresh agent works without the memory search tools.
+- Searches, corpora and other tools somebody calls still find everything. Search results from a routed session are marked `[routed]`.
+
+To-do lists written with `work_state_write` do not record their session. claude-mem links them through the captured tool call, so a list whose call was skipped (`CLAUDE_MEM_SKIP_TOOLS`) or pruned (`CLAUDE_MEM_TOOL_USES_RETENTION_DAYS`) counts as normal. Sessions stored before routes existed, and rows synced from another device, count as normal too.
 
 ## What switches, and what does not
 

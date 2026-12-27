@@ -348,6 +348,8 @@ export function buildHumanRequests(view, records = {}, { titleCache = {}, ledger
         return { ...product, fileUrl: localFiles ? fileUrl(product) : null, available };
       });
     const relatedIds = new Set(request.conversationKeys.flatMap((key) => sessionIdsByKey.get(key) ?? []));
+    // One session on an observer route is enough: the card's text is written from all of its work.
+    if ([...relatedIds, ...request.items.map((item) => item.agentSessionId)].some((id) => sessions.get(id)?.observer_route)) request.routed = true;
     const related = [...relatedIds].flatMap((id) => promptsBySession.get(id) ?? []);
     // A new ask is activity on its request, even before any agent records work.
     request.updatedAtEpoch = Math.max(request.updatedAtEpoch, request.original.atEpoch ?? 0, ...related.map((prompt) => prompt.created_at_epoch ?? 0));
