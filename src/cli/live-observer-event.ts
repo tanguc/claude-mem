@@ -1,4 +1,4 @@
-import { workerHttpRequest, getWorkerHost } from '../shared/worker-utils.js';
+import { workerHttpRequest, getWorkerHost, recordLostObserverInput } from '../shared/worker-utils.js';
 import { loadFromFileOnce } from '../shared/hook-settings.js';
 import { remoteHookSpoolReceipt, type HookSpoolEntry } from '../shared/hook-spool.js';
 import { remoteHookSpoolToken, usesRemoteHookSpool, REMOTE_SPOOL_PROTOCOL_VERSION } from '../shared/hook-spool-remote.js';
@@ -61,13 +61,14 @@ export function queueLiveObserverInput(entry: HookSpoolEntry, queue: ObserverInp
 
 export function sendLiveObserverEvent(entry: HookSpoolEntry, observerQueueKey?: string): string {
   const receipt = remoteHookSpoolReceipt(entry);
-  const handoff = deliver(entry, observerQueueKey).catch(() => {
+  const handoff = deliver(entry, observerQueueKey).catch(async () => {
     // An ambiguous handoff is never resent from here: the worker may already
     // have it. With a queue file, the worker's drain finds it either way.
     if (observerQueueKey) {
       logger.warn('HOOK', 'Live observer handoff unavailable; the input stays queued on disk for the worker', { kind: entry.kind });
     } else {
       logger.warn('HOOK', 'Live observer handoff unavailable; skipped event', { kind: entry.kind });
+      await recordLostObserverInput();
     }
   });
   handoffs.add(handoff);

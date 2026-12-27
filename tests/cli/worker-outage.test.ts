@@ -36,6 +36,15 @@ function runOutageScript(body: string, threshold = 3): OutageScriptResult & { da
   const source = `
     const w = await import(${JSON.stringify(WORKER_UTILS_URL)});
     const out = {};
+    const realNow = Date.now;
+    /** An outage of three failed hooks, the first of them \`minutes\` ago. */
+    const outage = async (minutes) => {
+      Date.now = () => realNow() - minutes * 60_000;
+      await w.recordWorkerUnreachable();
+      Date.now = realNow;
+      await w.recordWorkerUnreachable();
+      await w.recordWorkerUnreachable();
+    };
     ${body}
     process.stdout.write('OUT=' + JSON.stringify(out));
   `;
@@ -88,7 +97,7 @@ describe('worker outage never blocks the hook', () => {
 
   it.each([429, 503])('clears a prior unreachable streak when the API answers %i', (status) => {
     const result = runOutageScript(`
-      for (let i = 0; i < 3; i++) await w.recordWorkerUnreachable();
+      await outage(11);
       out.priorNotice = await w.consumeWorkerOutageNotice('session-a');
       globalThis.fetch = async (url) => String(url).endsWith('/api/ready')
         ? new Response('event: phase\\ndata: {"phase":"ready"}\\n\\n', {
@@ -114,6 +123,31 @@ describe('worker outage never blocks the hook', () => {
 });
 
 describe('consumeWorkerOutageNotice', () => {
+  it('stays silent in a short outage, when every note waits in the disk queue', () => {
+    const result = runOutageScript(`
+      await outage(9);
+      out.notice = await w.consumeWorkerOutageNotice('session-a');
+    `);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.output.notice).toBeNull();
+  });
+
+  it('shows a short outage that lost a note', () => {
+    const result = runOutageScript(`
+      await outage(1);
+      await w.recordLostObserverInput();
+      out.notice = await w.consumeWorkerOutageNotice('session-a');
+      await w.__resetWorkerFailureCounterForTesting();
+      await outage(1);
+      out.nextOutage = await w.consumeWorkerOutageNotice('session-a');
+    `);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.output.notice).toContain('1 note was lost');
+    expect(result.output.nextOutage).toBeNull();
+  });
+
   it('stays silent until the fail-loud latch trips', () => {
     const result = runOutageScript(`
       await w.recordWorkerUnreachable();
@@ -127,7 +161,7 @@ describe('consumeWorkerOutageNotice', () => {
 
   it('shows the notice once per session per outage', () => {
     const result = runOutageScript(`
-      for (let i = 0; i < 3; i++) await w.recordWorkerUnreachable();
+      await outage(11);
       out.first = await w.consumeWorkerOutageNotice('session-a');
       out.repeat = await w.consumeWorkerOutageNotice('session-a');
       out.otherSession = await w.consumeWorkerOutageNotice('session-b');
@@ -139,6 +173,7 @@ describe('consumeWorkerOutageNotice', () => {
     expect(result.exitCode).toBe(0);
     expect(result.output.first).toContain('claude-mem worker unreachable for 3 consecutive hooks');
     expect(result.output.first).toContain('your prompts are not blocked');
+    expect(result.output.first).toContain('new notes wait on disk');
     expect(result.output.first).toContain('npx claude-mem restart');
     expect(result.output.repeat).toBeNull();
     expect(result.output.otherSession).toContain('claude-mem worker unreachable');
@@ -150,11 +185,11 @@ describe('consumeWorkerOutageNotice', () => {
 
   it('notifies the same session again for the next outage after the worker recovers', () => {
     const result = runOutageScript(`
-      for (let i = 0; i < 3; i++) await w.recordWorkerUnreachable();
+      await outage(11);
       out.firstOutage = await w.consumeWorkerOutageNotice('session-a');
       await w.__resetWorkerFailureCounterForTesting();
       out.afterRecovery = await w.consumeWorkerOutageNotice('session-a');
-      for (let i = 0; i < 3; i++) await w.recordWorkerUnreachable();
+      await outage(11);
       out.secondOutage = await w.consumeWorkerOutageNotice('session-a');
     `);
 

@@ -2003,6 +2003,10 @@ interface HookFailureState {
   consecutiveFailures: number;
   lastFailureAt: number;
   thresholdTripped: boolean;
+  /** When this outage's first failed hook ran. */
+  firstFailureAt?: number;
+  /** Observer inputs of this outage that reached neither the worker nor the disk queue. */
+  lostInputs?: number;
   /**
    * Sessions that already got this outage's user notice (see
    * consumeWorkerOutageNotice). Cleared with the rest of the state when the
@@ -2012,6 +2016,12 @@ interface HookFailureState {
 }
 
 const FAIL_LOUD_DEFAULT_THRESHOLD = 3;
+/**
+ * A busy or restarting worker misses hooks without losing a note: they wait in
+ * the disk queue. Hooks replace a wedged worker once it is 5 minutes old, so a
+ * worker still silent after 10 is not coming back by itself.
+ */
+const OUTAGE_NOTICE_AFTER_MS = 10 * 60_000;
 /** Bounds the notified-session list so the state file stays tiny in a long outage. */
 const MAX_NOTIFIED_SESSION_IDS = 20;
 const HOOK_FAILURE_LOCK_WAIT_MS = 1_000;
@@ -2114,6 +2124,8 @@ function parseHookFailureState(parsed: Partial<HookFailureState>): HookFailureSt
     // existed must still escalate once if their count already exceeds a
     // subsequently lowered threshold.
     thresholdTripped: parsed.thresholdTripped === true,
+    ...(typeof parsed.firstFailureAt === 'number' && parsed.firstFailureAt > 0 ? { firstFailureAt: parsed.firstFailureAt } : {}),
+    ...(typeof parsed.lostInputs === 'number' && parsed.lostInputs > 0 ? { lostInputs: parsed.lostInputs } : {}),
     notifiedSessionIds: Array.isArray(parsed.notifiedSessionIds)
       ? parsed.notifiedSessionIds
         .filter((sessionId): sessionId is string => typeof sessionId === 'string')
@@ -2210,13 +2222,28 @@ export function getActiveHookType(): TelemetryHookType | null {
  * blocked, and how to recover. When this hook process diagnosed an orphaned
  * port, the port fix replaces the generic recovery hint.
  */
-function buildWorkerOutageNotice(consecutiveFailures: number): string {
+function buildWorkerOutageNotice(consecutiveFailures: number, lostInputs = 0): string {
   const recovery = unbindablePortDiagnosis !== null
     ? `The worker cannot bind port ${unbindablePortDiagnosis} on ${getWorkerHost()}: the system refuses it (EACCES or EADDRNOTAVAIL). ${UNBINDABLE_PORT_REMEDIATION}.`
     : orphanedPortDiagnosis !== null
       ? `Port ${orphanedPortDiagnosis} is held by an unreachable process that no PID file claims, so the worker cannot bind it. ${ORPHANED_PORT_REMEDIATION}.`
       : 'Run `npx claude-mem restart`; if it keeps failing, run `npx claude-mem doctor`.';
-  return `claude-mem worker unreachable for ${consecutiveFailures} consecutive hooks — memory features are degraded, but your prompts are not blocked. ${recovery}`;
+  const notes = lostInputs > 0
+    ? `${lostInputs} note${lostInputs === 1 ? ' was' : 's were'} lost: the disk queue could not be written`
+    : 'new notes wait on disk until it answers';
+  return `claude-mem worker unreachable for ${consecutiveFailures} consecutive hooks. Memory features are degraded (${notes}), but your prompts are not blocked. ${recovery}`;
+}
+
+/** An observer input reached neither the worker nor the disk queue. Kept for the session notice; never throws. */
+export async function recordLostObserverInput(): Promise<void> {
+  const lockToken = await acquireHookFailureLock();
+  if (lockToken === null) return;
+  try {
+    const state = readHookFailureState();
+    writeHookFailureStateAtomic({ ...state, lostInputs: (state.lostInputs ?? 0) + 1 });
+  } finally {
+    releaseHookFailureLock(lockToken);
+  }
 }
 
 export function isWorkerUnavailableError(error: unknown): boolean {
@@ -2300,11 +2327,12 @@ export async function recordWorkerUnreachable(): Promise<number> {
   try {
     const { state, preLatchWriter } = readHookFailureStateWithWriter();
     preLatchState = preLatchWriter;
+    const now = Date.now();
     next = {
+      ...state,
       consecutiveFailures: state.consecutiveFailures + 1,
-      lastFailureAt: Date.now(),
-      thresholdTripped: state.thresholdTripped,
-      notifiedSessionIds: state.notifiedSessionIds,
+      lastFailureAt: now,
+      firstFailureAt: state.firstFailureAt ?? now,
     };
     const threshold = getFailLoudThreshold();
     shouldEscalate = next.consecutiveFailures >= threshold && !next.thresholdTripped;
@@ -2347,8 +2375,9 @@ export async function recordWorkerUnreachable(): Promise<number> {
  * model on the next turn instead of showing it to the user.
  *
  * Returns the notice once per session per outage: only after the fail-loud
- * latch has tripped, and only if this session has not seen it yet. Returns
- * null otherwise, including when the state cannot be locked or persisted (a
+ * latch has tripped, only when notes are at risk (one was lost, or the worker
+ * has been silent for OUTAGE_NOTICE_AFTER_MS), and only if this session has
+ * not seen it yet. Returns null otherwise, including when the state cannot be locked or persisted (a
  * notice that cannot be recorded as shown would repeat on every prompt).
  */
 export async function consumeWorkerOutageNotice(sessionId: string | undefined): Promise<string | null> {
@@ -2359,11 +2388,13 @@ export async function consumeWorkerOutageNotice(sessionId: string | undefined): 
     const state = readHookFailureState();
     const notifiedSessionIds = state.notifiedSessionIds ?? [];
     if (!state.thresholdTripped || notifiedSessionIds.includes(sessionId)) return null;
+    const lasting = state.firstFailureAt !== undefined && Date.now() - state.firstFailureAt >= OUTAGE_NOTICE_AFTER_MS;
+    if (!lasting && !state.lostInputs) return null;
     const persisted = writeHookFailureStateAtomic({
       ...state,
       notifiedSessionIds: [...notifiedSessionIds, sessionId].slice(-MAX_NOTIFIED_SESSION_IDS),
     });
-    return persisted ? buildWorkerOutageNotice(state.consecutiveFailures) : null;
+    return persisted ? buildWorkerOutageNotice(state.consecutiveFailures, state.lostInputs) : null;
   } finally {
     releaseHookFailureLock(lockToken);
   }
@@ -2377,7 +2408,7 @@ async function resetWorkerFailureCounter(): Promise<void> {
   if (lockToken === null) return;
   try {
     const state = readHookFailureState();
-    if (state.consecutiveFailures === 0 && !state.thresholdTripped) return;
+    if (state.consecutiveFailures === 0 && !state.thresholdTripped && !state.lostInputs) return;
     writeHookFailureStateAtomic({ consecutiveFailures: 0, lastFailureAt: 0, thresholdTripped: false });
   } finally {
     releaseHookFailureLock(lockToken);
