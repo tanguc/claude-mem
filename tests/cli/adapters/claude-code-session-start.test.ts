@@ -70,3 +70,12 @@ describe('Claude Code SessionStart hook matchers', () => {
     });
   }
 });
+
+describe('Claude Code SessionStart model', () => {
+  it('carries the model the session starts with, for its observer route', () => {
+    expect(claudeCodeAdapter.normalizeInput({ ...baseInput, model: 'lab/example-7b' }).model).toBe('lab/example-7b');
+    for (const model of [undefined, null, '', 42, { id: 'lab/example-7b' }]) {
+      expect(claudeCodeAdapter.normalizeInput({ ...baseInput, model }).model).toBeUndefined();
+    }
+  });
+});

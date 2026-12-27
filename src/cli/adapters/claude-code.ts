@@ -84,6 +84,8 @@ export const claudeCodeAdapter: PlatformAdapter = {
         ? source
         : undefined,
       sessionStartCardFile: firstFilledString(r[SESSION_START_CARD_FILE_KEY]),
+      // only SessionStart carries it
+      model: firstFilledString(r.model),
       prompt: firstFilledString(r.prompt, r.userPrompt),
       submittedPrompt: normalizeSubmittedPrompt(r),
       toolName,

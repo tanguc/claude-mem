@@ -16,9 +16,9 @@ import { logger } from '../utils/logger.js';
 
 /**
  * What this event says about CLAUDE_MEM_OBSERVER_ROUTES: the models its session
- * has used lately and the route its environment names. The worker decides; no
- * Claude Code hook payload carries the model, so it is read from the transcript
- * here. Empty while routes are off and no route is named.
+ * has used lately and the route its environment names. The worker decides. Of
+ * Claude Code's hooks only SessionStart carries the model, so the transcript is
+ * read for it too. Empty while routes are off and no route is named.
  */
 export function observerRouteSignals(
   input: NormalizedHookInput,
