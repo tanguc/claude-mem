@@ -3832,6 +3832,7 @@ function buildHumanRequests(view, records2 = {}, { titleCache = {}, ledger = nul
       return { ...product, fileUrl: localFiles ? fileUrl(product) : null, available };
     });
     const relatedIds = new Set(request.conversationKeys.flatMap((key) => sessionIdsByKey.get(key) ?? []));
+    if ([...relatedIds, ...request.items.map((item) => item.agentSessionId)].some((id) => sessions.get(id)?.observer_route)) request.routed = true;
     const related = [...relatedIds].flatMap((id) => promptsBySession.get(id) ?? []);
     request.updatedAtEpoch = Math.max(request.updatedAtEpoch, request.original.atEpoch ?? 0, ...related.map((prompt) => prompt.created_at_epoch ?? 0));
     if (!request.agentIds.length) {
@@ -3939,6 +3940,23 @@ var init_owner_goals = __esm({
 // src/services/work-view/work-state-limits.mjs
 var init_work_state_limits = __esm({
   "src/services/work-view/work-state-limits.mjs"() {
+    "use strict";
+  }
+});
+
+// src/shared/observer-route-visibility.ts
+function visibleToRouteSql(sessionAlias, route = "?") {
+  return `(${sessionAlias}.observer_route IS NULL OR ${sessionAlias}.observer_route IS ${route})`;
+}
+function storesObserverRoutes(database) {
+  const columns = database.prepare("PRAGMA table_info(sdk_sessions)").all();
+  return columns.some((column) => column.name === "observer_route");
+}
+function unroutedSessionSql(database, sessionAlias) {
+  return storesObserverRoutes(database) ? visibleToRouteSql(sessionAlias, "NULL") : "1";
+}
+var init_observer_route_visibility = __esm({
+  "src/shared/observer-route-visibility.ts"() {
     "use strict";
   }
 });
@@ -4260,6 +4278,7 @@ var normalizedKey, iso, effectiveStatus, listId, taskId;
 var init_work_state_reduce = __esm({
   "src/services/work-view/work-state-reduce.mjs"() {
     "use strict";
+    init_observer_route_visibility();
     init_shared_records();
     init_work_state_status();
     normalizedKey = (value) => String(value).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
@@ -4721,7 +4740,7 @@ function bandFor(confidence) {
   return confidence >= JOIN_THRESHOLD ? "join" : confidence >= SUGGEST_THRESHOLD ? "suggest" : "new";
 }
 function contextReader(database) {
-  const sessions = database.prepare("SELECT id, memory_session_id FROM sdk_sessions WHERE platform_source = ? AND content_session_id = ? ORDER BY id");
+  const sessions = database.prepare(`SELECT id, memory_session_id FROM sdk_sessions WHERE platform_source = ? AND content_session_id = ? AND ${unroutedSessionSql(database, "sdk_sessions")} ORDER BY id`);
   const cache = /* @__PURE__ */ new Map();
   return (conversationKey2, { project = null, startedAt = null } = {}) => {
     if (cache.has(conversationKey2)) return cache.get(conversationKey2);
@@ -4976,6 +4995,7 @@ var init_request_judge = __esm({
     init_EnvManager();
     init_cmem_gateway();
     init_openrouter_base_url();
+    init_observer_route_visibility();
     init_paths();
     init_SettingsDefaultsManager();
     init_request_groups();
@@ -5034,11 +5054,12 @@ function queryInChunks(database, values2, sqlFor, parametersFor = (chunk) => chu
 }
 function readCandidates(database, { sinceEpoch = 0, conversationKeys = null, fullAsks = false, recentAsks = false, excludedPromptIds = null }) {
   const columns = "SELECT id, platform_source, content_session_id, project, user_prompt, started_at_epoch FROM sdk_sessions";
+  const unrouted = unroutedSessionSql(database, "sdk_sessions");
   const pairs = conversationKeys?.map((key) => JSON.parse(key).slice(1));
-  const stored = pairs ? queryInChunks(database, pairs, (chunk) => `${columns} WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => "(?, ?)").join(",")})`, (chunk) => chunk.flat(), 250) : database.prepare(`${columns} WHERE started_at_epoch >= ?
+  const stored = pairs ? queryInChunks(database, pairs, (chunk) => `${columns} WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => "(?, ?)").join(",")}) AND ${unrouted}`, (chunk) => chunk.flat(), 250) : database.prepare(`${columns} WHERE ${unrouted} AND (started_at_epoch >= ?
         OR id IN (SELECT DISTINCT session_db_id FROM user_prompts WHERE created_at_epoch >= ?)
         OR id IN (SELECT DISTINCT session_db_id FROM tool_uses WHERE created_at_epoch >= ?)
-        OR memory_session_id IN (SELECT DISTINCT memory_session_id FROM observations WHERE created_at_epoch >= ?)`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
+        OR memory_session_id IN (SELECT DISTINCT memory_session_id FROM observations WHERE created_at_epoch >= ?))`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
   if (!stored.length) return [];
   const sessions = withDerivedProjects(database, stored);
   const ids = [...new Set(sessions.map((session) => session.id))];
@@ -5860,7 +5881,7 @@ function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now(), pri
       const since2 = amendSince ? Date.parse(amendSince) : 0;
       const observations = db().prepare(`SELECT o.id, o.type, o.title, o.subtitle, o.created_at_epoch FROM observations o
         JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
-        WHERE s.platform_source = ? AND s.content_session_id = ? AND o.created_at_epoch > ? ORDER BY o.created_at_epoch, o.id`);
+        WHERE s.platform_source = ? AND s.content_session_id = ? AND o.created_at_epoch > ? AND ${unroutedSessionSql(db(), "s")} ORDER BY o.created_at_epoch, o.id`);
       const conversations = details.conversations.map((conversation2) => {
         const [, platform, sessionId] = JSON.parse(conversation2.conversationKey);
         return {
@@ -5958,6 +5979,7 @@ var init_request_groups = __esm({
     init_shared_file_hooks();
     init_work_state_status();
     init_atomic_json();
+    init_observer_route_visibility();
     init_request_projection();
     DATA_DIR2 = process.env.CLAUDE_MEM_DATA_DIR || join11(homedir9(), ".claude-mem");
     LEDGER_DIR = join11(DATA_DIR2, "work-view");
@@ -6347,6 +6369,9 @@ function observationMediaFromMetadata(metadataJson) {
   }
 }
 
+// src/services/work-view/agent-view.mjs
+init_observer_route_visibility();
+
 // src/services/work-view/work-state-labels.mjs
 init_my_focus();
 init_owner_goals();
@@ -6490,7 +6515,7 @@ function readAgentRecords(database, { observationLimit = 300, summaryLimit = 100
     predicates.push(`memory_session_id IN (${memoryIds.map(() => "?")})`);
     args.push(...memoryIds);
   }
-  const columns = "id, project, platform_source, content_session_id, memory_session_id, user_prompt, custom_title, status, started_at_epoch, completed_at_epoch";
+  const columns = `id, project, platform_source, content_session_id, memory_session_id, user_prompt, custom_title, status, started_at_epoch, completed_at_epoch${storesObserverRoutes(database) ? ", observer_route" : ""}`;
   const loaded = new Map((predicates.length ? safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE ${predicates.join(" OR ")}`, args) : []).map((session) => [session.id, session]));
   const recentAsks = safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE id IN (
     SELECT session_db_id FROM user_prompts WHERE created_at_epoch >= ? GROUP BY session_db_id ORDER BY MAX(created_at_epoch) DESC LIMIT ?)`, [now - REQUEST_WINDOW_MS, requestSessionLimit]);
