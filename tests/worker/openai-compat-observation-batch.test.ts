@@ -114,7 +114,7 @@ describe('OpenAI-compatible observation batching (#4967)', () => {
     });
   }
 
-  for (const barrier of [{ type: 'summarize' }, { prompt_number: 2 }, { agentId: 'other' },
+  for (const barrier of [{ type: 'summarize' }, { prompt_number: 2 },
     { agentType: 'other' }, { cwd: '/other-project' }]) {
     it(`does not cross or skip the FIFO barrier ${JSON.stringify(barrier)}`, () => {
       const h = harness(); const id = h.enqueue();
@@ -124,6 +124,18 @@ describe('OpenAI-compatible observation batching (#4967)', () => {
       expect(h.buffer.getPendingCount(h.session.sessionDbId)).toBe(3);
     });
   }
+
+  it('batches one agent\'s events past another agent\'s, which keep their place', () => {
+    const h = harness();
+    const [a1, b1, a2, b2, a3] = ['a', 'b', 'a', 'b', 'a'].map((agentId, i) => h.enqueue({ agentId, tool_response: `event-${i}` }));
+    h.enqueue({ type: 'summarize' });
+    h.enqueue({ agentId: 'a' });
+    const prompt = h.render(h.first());
+    expect(h.session.claimedMessageIds).toEqual([a1, a2, a3]);
+    expect(prompt).not.toContain('event-1');
+    expect(h.first()._persistentId).toBe(b1);
+    expect(h.first()._persistentId).toBe(b2);
+  });
 
   it('ends the batch at the model-window character budget', () => {
     const h = harness('32', 10_000);

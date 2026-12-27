@@ -1107,15 +1107,20 @@ export class SessionManager {
       && !isSimpleTierMessage(message.type, message.tool_name);
   }
 
-  /** Extend the current request without advancing the asynchronous iterator. */
-  claimNextObservation(sessionDbId: number, accepts: (message: PendingMessageWithId) => boolean): PendingMessageWithId | null {
+  /** Extend the current request without advancing the asynchronous iterator. `passes`: see claimNextMatching. */
+  claimNextObservation(
+    sessionDbId: number,
+    accepts: (message: PendingMessageWithId) => boolean,
+    passes?: (message: PendingMessageWithId) => boolean,
+  ): PendingMessageWithId | null {
     const session = this.sessions.get(sessionDbId);
     if (!session || session.abortController.signal.aborted) return null;
     if (!runMayServeSession(session, session.observerChainEntry)) return null;
     const message = this.buffer.claimNextMatching(sessionDbId,
       candidate => candidate.type === 'observation'
         && !this.leavesSimpleTier(session, candidate)
-        && accepts(candidate));
+        && accepts(candidate),
+      passes);
     if (message) {
       session.claimedMessageIds.push(message._persistentId);
       session.earliestPendingTimestamp = Math.min(session.earliestPendingTimestamp ?? message._originalTimestamp, message._originalTimestamp);

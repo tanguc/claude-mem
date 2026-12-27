@@ -991,7 +991,10 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
           cwd: candidate.cwd,
         }, fieldMaxChars);
         return combined.length + 2 + addition.length <= maxChars;
-      });
+      // Agents working side by side interleave their tool calls. Stopping at each change of agent
+      // left 1.3 events per turn on a session with eight of them; passing over the others' keeps
+      // every agent's own order.
+      }, candidate => candidate.type === 'observation' && candidate.agentId !== first.agentId);
       if (!next) break;
       combined += '\n\n' + addition;
       events++;

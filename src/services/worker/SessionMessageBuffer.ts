@@ -380,17 +380,30 @@ export class SessionMessageBuffer {
     }
   }
 
-  /** Claim only the immediate FIFO head, never wait or cross a rejected barrier. */
-  claimNextMatching(sessionDbId: number, accepts: (message: PendingMessageWithId) => boolean): PendingMessageWithId | null {
+  /**
+   * Claim the FIFO head without waiting. Messages `passes` allows stay where
+   * they are and the next one is tried; any other message that is not accepted
+   * is a barrier.
+   */
+  claimNextMatching(
+    sessionDbId: number,
+    accepts: (message: PendingMessageWithId) => boolean,
+    passes: (message: PendingMessageWithId) => boolean = () => false,
+  ): PendingMessageWithId | null {
     this.pruneExpired();
-    const next = this.buffers.get(sessionDbId)?.find(message => !message.claimed && !message.parked);
-    if (!next) return null;
-    const message = { ...next.message, _persistentId: next.id, _originalTimestamp: next.enqueuedAt };
-    if (!accepts(message)) return null;
-    next.claimed = true;
-    if (next.message.durableKey) this.sink?.claimed(next.message.durableKey);
-    this.onMutate?.();
-    return message;
+    for (const next of this.buffers.get(sessionDbId) ?? []) {
+      if (next.claimed || next.parked) continue;
+      const message = { ...next.message, _persistentId: next.id, _originalTimestamp: next.enqueuedAt };
+      if (!accepts(message)) {
+        if (passes(message)) continue;
+        return null;
+      }
+      next.claimed = true;
+      if (next.message.durableKey) this.sink?.claimed(next.message.durableKey);
+      this.onMutate?.();
+      return message;
+    }
+    return null;
   }
 
   private claimNext(sessionDbId: number): BufferedMessage | null {
