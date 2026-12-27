@@ -5057,16 +5057,16 @@ function readCandidates(database, { sinceEpoch = 0, conversationKeys = null, ful
   const unrouted = unroutedSessionSql(database, "sdk_sessions");
   const pairs = conversationKeys?.map((key) => JSON.parse(key).slice(1));
   const stored = pairs ? queryInChunks(database, pairs, (chunk) => `${columns} WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => "(?, ?)").join(",")}) AND ${unrouted}`, (chunk) => chunk.flat(), 250) : database.prepare(`${columns} WHERE ${unrouted} AND (started_at_epoch >= ?
-        OR id IN (SELECT DISTINCT session_db_id FROM user_prompts WHERE created_at_epoch >= ?)
-        OR id IN (SELECT DISTINCT session_db_id FROM tool_uses WHERE created_at_epoch >= ?)
-        OR memory_session_id IN (SELECT DISTINCT memory_session_id FROM observations WHERE created_at_epoch >= ?))`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
+        OR EXISTS (SELECT 1 FROM user_prompts WHERE session_db_id = sdk_sessions.id AND created_at_epoch >= ?)
+        OR EXISTS (SELECT 1 FROM tool_uses WHERE session_db_id = sdk_sessions.id AND created_at_epoch >= ?)
+        OR EXISTS (SELECT 1 FROM observations WHERE memory_session_id = sdk_sessions.memory_session_id AND created_at_epoch >= ?))`).all(sinceEpoch, sinceEpoch, sinceEpoch, sinceEpoch);
   if (!stored.length) return [];
   const sessions = withDerivedProjects(database, stored);
   const ids = [...new Set(sessions.map((session) => session.id))];
   const prompts = queryInChunks(database, ids, (chunk) => `SELECT id, session_db_id, prompt_number, ${fullAsks ? "prompt_text" : "substr(prompt_text, 1, 1200) AS prompt_text"}, created_at_epoch
     FROM user_prompts WHERE session_db_id IN (${placeholders(chunk)})`);
   const writes = queryInChunks(database, ids, (chunk) => `SELECT session_db_id, tool_input, created_at_epoch FROM tool_uses
-    WHERE tool_name LIKE '%work_state_write%' AND session_db_id IN (${placeholders(chunk)})`);
+    WHERE id IN (SELECT id FROM tool_uses WHERE tool_name LIKE '%work_state_write%' AND session_db_id IN (${placeholders(chunk)}))`);
   const observations = queryInChunks(database, ids, (chunk) => `SELECT s.id AS session_db_id, COUNT(*) AS count, MAX(o.created_at_epoch) AS last_epoch
     FROM observations o JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
     WHERE s.id IN (${placeholders(chunk)}) GROUP BY s.id`);
