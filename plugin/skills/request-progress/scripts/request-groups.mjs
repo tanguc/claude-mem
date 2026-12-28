@@ -4618,7 +4618,7 @@ function loadClaudeMemEnv() {
     const content = readFileSync8(envFile, "utf-8");
     const parsed = parseEnvFile(content);
     const result = {};
-    for (const key of CREDENTIAL_KEYS) {
+    for (const key of [...CREDENTIAL_KEYS, ...MODEL_KEYS]) {
       if (parsed[key]) result[key] = parsed[key];
     }
     return result;
@@ -4631,7 +4631,7 @@ function getCredential(key) {
   const env = loadClaudeMemEnv();
   return env[key];
 }
-var CREDENTIAL_KEYS;
+var CREDENTIAL_KEYS, MODEL_KEYS;
 var init_EnvManager = __esm({
   "src/shared/EnvManager.ts"() {
     "use strict";
@@ -4653,6 +4653,12 @@ var init_EnvManager = __esm({
       "OPENAI_COMPAT_API_KEY",
       "OPENAI_COMPAT_API_KEYS",
       "CLAUDE_CODE_OAUTH_TOKEN"
+    ];
+    MODEL_KEYS = [
+      "ANTHROPIC_MODEL",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL"
     ];
   }
 });
