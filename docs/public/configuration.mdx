@@ -329,6 +329,7 @@ Gateway credentials live in `~/.claude-mem/.env`, not `settings.json`.
 | `ANTHROPIC_AUTH_TOKEN` | none | Optional LiteLLM master key or virtual key |
 | `ANTHROPIC_API_KEY` | none | Direct Anthropic API key; normally omit this in LiteLLM gateway mode |
 | `ANTHROPIC_FALLBACK_API_KEY` | none | Anthropic API key used only while the Claude Code login is held for quota (`CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD=api-key`). Never passed to the CLI otherwise |
+| `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` | none | Model names for claude-mem's own Claude runs. Set any of them and every model variable inherited from the session that started the worker is dropped. Set none and the inherited names stay, for an explicit gateway or cloud backend |
 
 Use [LiteLLM Gateway](configuration/litellm-gateway) when you want `CLAUDE_MEM_PROVIDER=claude` to route through LiteLLM while preserving the Claude Agent SDK worker path.
 

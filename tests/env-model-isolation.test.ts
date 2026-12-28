@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { buildIsolatedEnv } from '../src/shared/EnvManager.js';
+import { buildIsolatedEnv, loadClaudeMemEnv, saveClaudeMemEnv } from '../src/shared/EnvManager.js';
 import { SettingsDefaultsManager } from '../src/shared/SettingsDefaultsManager.js';
 
 const MODEL_OVERRIDES = [
@@ -101,5 +101,58 @@ describe('observer model environment isolation (#5315)', () => {
     const result = buildIsolatedEnv();
 
     for (const key of MODEL_OVERRIDES) expect(result[key]).toBeUndefined();
+  });
+
+  const OBSERVER_MODELS = {
+    ANTHROPIC_MODEL: 'observer-main',
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'observer-opus',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'observer-sonnet',
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'observer-haiku',
+  };
+  const envLines = (values: Record<string, string>) =>
+    Object.entries(values).map(([key, value]) => `${key}=${value}\n`).join('');
+
+  it.each([
+    'ANTHROPIC_BASE_URL=https://observer-gateway.example\n',
+    '',
+  ])('passes only the .env model names when it sets them (%s)', gateway => {
+    writeFileSync(join(dir, '.env'), gateway + envLines(OBSERVER_MODELS));
+
+    const result = buildIsolatedEnv();
+
+    for (const key of MODEL_OVERRIDES.filter(name => /^ANTHROPIC_/.test(name))) {
+      expect(result[key]).toBe((OBSERVER_MODELS as Record<string, string>)[key]);
+    }
+  });
+
+  it('drops every inherited model name when the .env sets only one', () => {
+    writeFileSync(join(dir, '.env'), 'ANTHROPIC_BASE_URL=https://observer-gateway.example\nANTHROPIC_DEFAULT_SONNET_MODEL=observer-sonnet\n');
+
+    const result = buildIsolatedEnv();
+
+    expect(result.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('observer-sonnet');
+    for (const key of MODEL_OVERRIDES.filter(name => /^ANTHROPIC_/.test(name) && name !== 'ANTHROPIC_DEFAULT_SONNET_MODEL')) {
+      expect(result[key]).toBeUndefined();
+    }
+  });
+
+  it('leaves .env model names out when credentials are excluded', () => {
+    writeFileSync(join(dir, '.env'), envLines(OBSERVER_MODELS));
+
+    const result = buildIsolatedEnv(false);
+
+    for (const key of Object.keys(OBSERVER_MODELS)) expect(result[key]).toBeUndefined();
+  });
+
+  it('keeps model names through load and save', () => {
+    writeFileSync(join(dir, '.env'), envLines(OBSERVER_MODELS));
+    expect(loadClaudeMemEnv()).toEqual(OBSERVER_MODELS);
+
+    saveClaudeMemEnv({ GEMINI_API_KEY: 'gemini-key' });
+    expect(loadClaudeMemEnv()).toEqual({ ...OBSERVER_MODELS, GEMINI_API_KEY: 'gemini-key' });
+
+    saveClaudeMemEnv({ ANTHROPIC_MODEL: '', ANTHROPIC_DEFAULT_OPUS_MODEL: 'observer-opus-2' });
+    expect(loadClaudeMemEnv().ANTHROPIC_MODEL).toBeUndefined();
+    expect(loadClaudeMemEnv().ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('observer-opus-2');
   });
 });

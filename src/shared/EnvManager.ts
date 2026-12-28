@@ -105,12 +105,17 @@ export interface ClaudeMemEnv {
   OPENAI_COMPAT_API_KEYS?: string;
   /** Long-lived token from `claude setup-token`; injected only on the Claude OAuth path (buildIsolatedEnvWithFreshOAuth), ahead of the credential store. */
   CLAUDE_CODE_OAUTH_TOKEN?: string;
+  /** Model names for claude-mem's own Claude runs. Not credentials. Any one of them replaces every model variable inherited from the session that started the worker. */
+  ANTHROPIC_MODEL?: string;
+  ANTHROPIC_DEFAULT_OPUS_MODEL?: string;
+  ANTHROPIC_DEFAULT_SONNET_MODEL?: string;
+  ANTHROPIC_DEFAULT_HAIKU_MODEL?: string;
 }
 
 /**
- * The only env keys ever copied out of ~/.claude-mem/.env. This is the
- * whitelist that load/save/buildIsolatedEnv enforce — only the keys listed
- * here cross the boundary. Do NOT replace the per-key copy loops with
+ * With MODEL_KEYS, the only env keys ever copied out of ~/.claude-mem/.env:
+ * load/save/buildIsolatedEnv enforce the two lists, only the keys named there
+ * cross the boundary. Do NOT replace the per-key copy loops with
  * Object.assign(result, parsed): that would let arbitrary keys (a leaked
  * CLAUDE_CODE_* or a typo'd ANTHROPIC_* variant) through (see #2375).
  *
@@ -132,6 +137,14 @@ const CREDENTIAL_KEYS = [
   'OPENAI_COMPAT_API_KEY',
   'OPENAI_COMPAT_API_KEYS',
   'CLAUDE_CODE_OAUTH_TOKEN',
+] as const;
+
+/** Kept apart from CREDENTIAL_KEYS: a model name is not a login. */
+const MODEL_KEYS = [
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 ] as const;
 
 // Node's stdlib .env parser (util.parseEnv, Node ≥20.12 / stable in 24):
@@ -187,7 +200,7 @@ export function loadClaudeMemEnv(): ClaudeMemEnv {
     const parsed = parseEnvFile(content);
 
     const result: ClaudeMemEnv = {};
-    for (const key of CREDENTIAL_KEYS) {
+    for (const key of [...CREDENTIAL_KEYS, ...MODEL_KEYS]) {
       if (parsed[key]) result[key] = parsed[key];
     }
 
@@ -219,7 +232,7 @@ export function saveClaudeMemEnv(env: ClaudeMemEnv): void {
   const updated: Record<string, string> = { ...existing };
 
   // undefined = leave the key untouched; falsy (e.g. '') = delete it.
-  for (const key of CREDENTIAL_KEYS) {
+  for (const key of [...CREDENTIAL_KEYS, ...MODEL_KEYS]) {
     const value = env[key];
     if (value === undefined) continue;
     if (value) {
@@ -283,6 +296,18 @@ function applyMissingProxyEnvFromClaudeSettings(isolatedEnv: Record<string, stri
     if (!trimmed) continue;
     isolatedEnv[key] = trimmed;
   }
+}
+
+/** No mix of two setups: once .env names a model, none of the inherited names stay. */
+function applyConfiguredModels(isolatedEnv: Record<string, string>): void {
+  const env = loadClaudeMemEnv();
+  const configured = MODEL_KEYS.filter(key => env[key]);
+  if (configured.length === 0) return;
+
+  for (const key of Object.keys(isolatedEnv)) {
+    if (MODEL_OVERRIDE_ENV_VAR.test(key)) delete isolatedEnv[key];
+  }
+  for (const key of configured) isolatedEnv[key] = env[key]!;
 }
 
 export function buildIsolatedEnv(includeCredentials: boolean = true): Record<string, string> {
@@ -389,6 +414,9 @@ export function buildIsolatedEnv(includeCredentials: boolean = true): Record<str
       }
     }
   }
+
+  // After the #5315 pass: names from .env are the user's own choice, gateway or not
+  if (includeCredentials) applyConfiguredModels(isolatedEnv);
 
   return isolatedEnv;
 }
