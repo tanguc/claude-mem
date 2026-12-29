@@ -397,7 +397,7 @@ describe('SearchRoutes Welcome Hint', () => {
   });
   }
 
-  it('uses the request-local account plan for the welcome hint trial promotion', async () => {
+  it('never offers the trial in the welcome hint', async () => {
     const previousPlan = process.env.CLAUDE_MEM_PRO_PLAN;
     const handler = captureContextInjectHandler(new SearchRoutes(mockSearchManager));
     const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
@@ -410,7 +410,7 @@ describe('SearchRoutes Welcome Hint', () => {
 
         const body = (res.send as any).mock.calls[0][0] as string;
         expect(body).toContain('# claude-mem status');
-        expect(body.includes('https://cmem.ai/pro?from=welcome-hint')).toBe(plan === 'none');
+        expect(body).not.toContain('cmem.ai/pro');
       }
     } finally {
       if (previousPlan === undefined) delete process.env.CLAUDE_MEM_PRO_PLAN;

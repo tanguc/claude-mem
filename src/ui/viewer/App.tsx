@@ -670,7 +670,6 @@ export function App() {
           setStoredWelcomeDismissed(false);
           setWelcomeDismissed(false);
         }}
-        showProTrialLink={route.view !== 'timeline'}
         showTeamBrainLink={settingsLoaded && !settings.CLAUDE_MEM_TEAMBRAIN_URL?.trim()}
         onOpenLogs={() => setLogsModalOpen(true)}
       />

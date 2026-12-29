@@ -19,11 +19,10 @@ describe('pro trial promo copy', () => {
   it('tags links with the source only — no trial length hint', () => {
     expect(proTrialUrl('installer')).toBe('https://cmem.ai/pro?from=installer');
     expect(proTrialUrl('session-start')).not.toContain('trial=');
-    expect(proTrialLine('welcome-hint')).toContain('https://cmem.ai/pro?from=welcome-hint');
   });
 
-  it('trims a plan before checking trial eligibility', () => {
-    expect(proTrialLine('context-banner', ' trial ')).toBe('');
+  it('shows no trial line in the terminal, whatever the plan', () => {
+    for (const plan of ['', 'none', 'trial', 'pro']) expect(proTrialLine('session-start', plan)).toBe('');
   });
 
   it('keeps the viewer mirror in sync with the Node-side copy', () => {

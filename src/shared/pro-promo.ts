@@ -54,16 +54,9 @@ export const PLAN_USAGE_GAIN_PERCENT = 100;
 export const PRO_TRIAL_PITCH = `${PRO_TRIAL_LABEL} — memory runs off-plan. Get up to ${PLAN_USAGE_GAIN_PERCENT}% more usage from your plan`;
 
 /**
- * One-line pitch + link, for plain-text surfaces (hook banners, welcome hint).
- * Callers that want ANSI styling should compose from PRO_TRIAL_PITCH and
- * proTrialUrl() instead so the escape codes stay at the presentation layer.
- *
- * `plan` is CLAUDE_MEM_PRO_PLAN. The pitch is left out once the install has a
- * plan (trial, pro or a TeamBrain seat) and kept for installs with no plan
- * (empty or `none`), as decided on #5540.
+ * One-line pitch for the hook banners and the welcome hint. This fork shows no
+ * trial offer, so it is always empty; the callers already leave out an empty line.
  */
-export function proTrialLine(source: ProPromoSource, plan = ''): string {
-  const trimmedPlan = plan.trim();
-  if (trimmedPlan === 'trial' || trimmedPlan === 'pro' || trimmedPlan === 'teambrain_seat') return '';
-  return `${String.fromCodePoint(0x2728)} ${PRO_TRIAL_PITCH} ${proTrialUrl(source)}`;
+export function proTrialLine(_source: ProPromoSource, _plan = ''): string {
+  return '';
 }

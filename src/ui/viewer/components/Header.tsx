@@ -27,7 +27,7 @@ interface HeaderProps {
   onShowHelp?: () => void;
   /** Show the TeamBrain link: settings have loaded and this install is in no team. */
   showTeamBrainLink?: boolean;
-  /** The timeline supplies its own dismissible Cloud Sync offer. */
+  /** Off in this fork: it shows no trial offer. */
   showProTrialLink?: boolean;
   /** Opens the memory logs; offered in the "…" menu where the floating logs button is hidden (narrow screens). */
   onOpenLogs?: () => void;
@@ -99,7 +99,7 @@ export function Header({
   onContextPreviewToggle,
   onShowHelp,
   showTeamBrainLink = false,
-  showProTrialLink = true,
+  showProTrialLink = false,
   onOpenLogs,
 }: HeaderProps) {
   const { t, locale, setLocale } = useI18n();
