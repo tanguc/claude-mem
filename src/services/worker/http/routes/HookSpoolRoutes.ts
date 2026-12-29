@@ -66,11 +66,21 @@ export class HookSpoolRoutes extends BaseRouteHandler {
         }
         this.ingesting.add(receipt);
         try {
-          if (await ingestHookSpoolEntry(entry, () => {}) === false) {
+          // Stored is enough: ingest goes on to start the observer, which can
+          // wait behind other sessions far longer than the client does.
+          let markStored = () => {};
+          const stored = new Promise<true>(resolve => { markStored = () => resolve(true); });
+          const ingest = ingestHookSpoolEntry(entry, markStored);
+          const outcome = await Promise.race([stored, ingest]);
+          if (outcome === false) {
             res.status(503).json({ error: 'The worker could not store this event yet; retry later' });
             return;
           }
           markers.markConsumed(receipt, Date.now());
+          ingest.catch((error: unknown) => {
+            logger.warn('HTTP', 'A stored remote event did not start the observer; the queue feeds it later', { kind: entry.kind },
+              error instanceof Error ? error : new Error(String(error)));
+          });
         } finally {
           this.ingesting.delete(receipt);
         }

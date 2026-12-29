@@ -86,6 +86,22 @@ describe('remote hook spool receipts', () => {
     expect(drains).toBe(0);
   });
 
+  it('confirms a stored event without waiting for the note writer to start, or when that fails', async () => {
+    let starts = 0;
+    const context = requireIngestContext();
+    setIngestContext({ ...context, ensureGeneratorRunning: () => {
+      starts++;
+      return starts === 1 ? new Promise<void>(() => {}) : Promise.reject(new Error('no provider'));
+    } });
+    for (const toolUseId of ['stuck', 'failing']) {
+      const event = { ...entry, payload: { ...entry.payload, toolUseId }, enqueuedAtEpochMs: Date.now() } as HookSpoolEntry;
+      expect((await send(event)).status).toBe(202);
+      expect((await send(event)).status).toBe(202);
+    }
+    expect(starts).toBe(2);
+    expect(queueObservation).toHaveBeenCalledTimes(2);
+  }, 3000);
+
   it('refuses an event it could not store, and stores the resend once', async () => {
     const fresh = { ...entry, enqueuedAtEpochMs: Date.now() };
     const context = requireIngestContext();
