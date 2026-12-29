@@ -86,6 +86,17 @@ describe('remote hook spool receipts', () => {
     expect(drains).toBe(0);
   });
 
+  it('refuses an event it could not store, and stores the resend once', async () => {
+    const fresh = { ...entry, enqueuedAtEpochMs: Date.now() };
+    const context = requireIngestContext();
+    setIngestContext({ ...context, dbManager: { getSessionStore: () => { throw new Error('database is locked'); } } as any });
+    expect((await send(fresh)).status).not.toBe(202);
+    setIngestContext(context);
+    expect((await send(fresh)).status).toBe(202);
+    expect((await send(fresh)).status).toBe(202);
+    expect(queueObservation).toHaveBeenCalledTimes(1);
+  });
+
   it('takes an old event too: observer inputs no longer expire, and no hook spool payload is stored', async () => {
     expect((await send({ ...entry, enqueuedAtEpochMs: Date.now() - LIVE_OBSERVER_MAX_AGE_MS })).status).toBe(202);
     expect(queueObservation).toHaveBeenCalledTimes(1);

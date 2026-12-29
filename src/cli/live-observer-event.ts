@@ -1,16 +1,18 @@
 import { workerHttpRequest, getWorkerHost, recordLostObserverInput } from '../shared/worker-utils.js';
 import { loadFromFileOnce } from '../shared/hook-settings.js';
 import { remoteHookSpoolReceipt, type HookSpoolEntry } from '../shared/hook-spool.js';
-import { remoteHookSpoolToken, usesRemoteHookSpool, REMOTE_SPOOL_PROTOCOL_VERSION } from '../shared/hook-spool-remote.js';
+import { remoteHookSpoolToken, usesRemoteHookSpool } from '../shared/hook-spool-remote.js';
+import { postRemoteSpoolEntry } from './remote-spool-post.js';
 import { logger } from '../utils/logger.js';
 import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { deliverLiveObserverHandoff, LIVE_OBSERVER_HANDOFF_TIMEOUT_MS } from '../shared/live-observer-handoff.js';
 import { ObserverInputQueue, type ObserverQueuePayload } from '../shared/observer-input-queue.js';
 
 /**
- * One live handoff, no background child or delivery retry. A local worker's
- * input is first written to the durable observer queue, so a failed handoff
- * leaves it on disk for the worker's drain instead of losing it.
+ * One live handoff. The input is first written to this machine's durable
+ * observer queue, so a failed handoff leaves it on disk instead of losing it:
+ * a local worker drains that queue itself, and for a remote worker the
+ * upload-spool child resends it (spool-hook-event.ts).
  */
 export { LIVE_OBSERVER_HANDOFF_TIMEOUT_MS };
 const handoffs = new Set<Promise<void>>();
@@ -37,14 +39,12 @@ export function parseHandoffTimeoutMs(raw: string | undefined): number {
 
 /**
  * Write-before-process on the hook side: the input goes to the durable queue
- * before the worker is asked to take it. A remote worker cannot read this
- * machine's queue, so remote transport writes nothing here (the worker queues
- * the input when it receives it). Returns the key, or undefined.
+ * before the worker is asked to take it. With a remote worker the file is an
+ * outbox: it goes once the worker acknowledges the input. Returns the key, or
+ * undefined.
  */
 export function queueLiveObserverInput(entry: HookSpoolEntry, queue: ObserverInputQueue = new ObserverInputQueue()): string | undefined {
   if (entry.kind !== 'observation' && entry.kind !== 'file_edit' && entry.kind !== 'summarize') return undefined;
-  const settings = loadFromFileOnce();
-  if (usesRemoteHookSpool(getWorkerHost(), settings.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, settings.CLAUDE_MEM_WORKER_URL)) return undefined;
   try {
     const { key, status } = queue.write(entry.kind, entry.payload as unknown as ObserverQueuePayload,
       { enqueuedAtEpochMs: entry.enqueuedAtEpochMs });
@@ -90,11 +90,16 @@ async function deliver(entry: HookSpoolEntry, observerQueueKey?: string): Promis
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (usesRemoteHookSpool(getWorkerHost(), settings.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, settings.CLAUDE_MEM_WORKER_URL)) {
     const token = remoteHookSpoolToken(settings.CLAUDE_MEM_WORKER_INGEST_TOKEN);
-    if (!token) return;
-    path = '/api/spool/ingest';
-    headers.Authorization = `Bearer ${token}`;
-    body = { protocolVersion: REMOTE_SPOOL_PROTOCOL_VERSION, entry };
-  } else if (entry.kind === 'observation' || entry.kind === 'file_edit') {
+    if (!token) throw new Error('CLAUDE_MEM_WORKER_INGEST_TOKEN is not set');
+    const outcome = await postRemoteSpoolEntry(entry, token, handoffTimeoutMs);
+    if (observerQueueKey) {
+      const queue = new ObserverInputQueue();
+      if (outcome === 'accepted') queue.remove(observerQueueKey);
+      else await queue.quarantine(observerQueueKey, 'rejected by the remote worker');
+    }
+    return;
+  }
+  if (entry.kind === 'observation' || entry.kind === 'file_edit') {
     path = '/api/sessions/observations';
     // The route reads only the snake_case tool fields. Sending the camelCase
     // copies too would double a large result past the worker's 5mb JSON cap.

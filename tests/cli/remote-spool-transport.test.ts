@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
+import * as drain from '../../src/services/worker/hook-spool-drain.js';
 import { HookSpoolRoutes } from '../../src/services/worker/http/routes/HookSpoolRoutes.js';
 import { HookSpool, type HookSpoolConsumedMarkers } from '../../src/shared/hook-spool.js';
 import { REMOTE_SPOOL_TIMEOUT_MS, REMOTE_SPOOL_REQUEST_TIMEOUT_MS } from '../../src/shared/hook-spool-remote.js';
@@ -21,6 +22,7 @@ let port: number;
 let mode: 'normal' | 'legacy' | 'wrong-ack' | 'slow-accept' | 'slow-reject';
 let requestPaths: string[];
 let livePayloads: unknown[];
+let storing: ReturnType<typeof spyOn>;
 const markers: HookSpoolConsumedMarkers = {
   isConsumed: () => false, markConsumed() {}, clearConsumed() {}, pruneConsumedBefore() {},
 };
@@ -68,10 +70,13 @@ beforeEach(async () => {
   mode = 'normal';
   requestPaths = [];
   livePayloads = [];
+  // No database here: ingest itself is covered by tests/worker/remote-hook-spool.test.ts.
+  storing = spyOn(drain, 'ingestHookSpoolEntry').mockResolvedValue(true);
   await listen();
 });
 afterEach(async () => {
   await close();
+  storing.mockRestore();
   rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
@@ -114,7 +119,8 @@ async function child(action: 'metadata' | 'nudged_metadata' | 'stop' | 'flush' |
       await settleHookSpoolNudges();
     }
     await uploadRemoteHookSpool();
-    console.log(JSON.stringify({ elapsedMs: performance.now() - started, entries: (await new HookSpool().entries()), spawnedArguments }));
+    const { ObserverInputQueue } = await import(${JSON.stringify(moduleUrl('src/shared/observer-input-queue.ts'))});
+    console.log(JSON.stringify({ queuedInputs: (await new ObserverInputQueue().index()).length, elapsedMs: performance.now() - started, entries: (await new HookSpool().entries()), spawnedArguments }));
   `;
   const proc = Bun.spawn([process.execPath, '-e', source], {
     cwd: root,
@@ -130,7 +136,7 @@ async function child(action: 'metadata' | 'nudged_metadata' | 'stop' | 'flush' |
     new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
   ]);
   if (exit !== 0) throw new Error(`client exited ${exit}: ${stderr}`);
-  return JSON.parse(stdout.trim().split('\n').pop()!) as { elapsedMs: number; entries: unknown[]; spawnedArguments: string[][] };
+  return JSON.parse(stdout.trim().split('\n').pop()!) as { queuedInputs: number; elapsedMs: number; entries: unknown[]; spawnedArguments: string[][] };
 }
 
 describe('remote hook spool forwarding', () => {
@@ -194,6 +200,19 @@ describe('remote hook spool forwarding', () => {
     await listen();
     expect((await child('flush')).entries).toEqual([]);
     expect(await spool.entries()).toEqual([original]);
+  });
+
+  it('keeps an observation while offline, asks for an upload, and delivers it once after recovery', async () => {
+    await close();
+    const offline = await child('post_run_command');
+    expect(offline.queuedInputs).toBe(1);
+    expect(offline.spawnedArguments.map(args => args.at(-1))).toEqual(['upload-spool']);
+    await listen();
+    expect((await child('flush')).queuedInputs).toBe(0);
+    expect(livePayloads).toHaveLength(1);
+    expect(livePayloads[0]).toMatchObject({ contentSessionId: 'windsurf-remote-session', toolName: 'Bash' });
+    await child('flush');
+    expect(livePayloads).toHaveLength(1);
   });
 
   it('never interprets a legacy bodyless nudge response as event acceptance', async () => {

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import * as worker from '../../src/shared/worker-utils.js';
 import * as settings from '../../src/shared/hook-settings.js';
 import { logger } from '../../src/utils/logger.js';
-import { HookSpool } from '../../src/shared/hook-spool.js';
+import { HookSpool, remoteHookSpoolReceipt } from '../../src/shared/hook-spool.js';
 import { spoolHookEvent, settleHookSpoolNudges } from '../../src/cli/spool-hook-event.js';
-import { parseHandoffTimeoutMs } from '../../src/cli/live-observer-event.js';
+import { parseHandoffTimeoutMs, queueLiveObserverInput, sendLiveObserverEvent, settleLiveObserverEvents } from '../../src/cli/live-observer-event.js';
 import { ObserverInputQueue } from '../../src/shared/observer-input-queue.js';
 
 let dir: string;
@@ -66,12 +66,50 @@ describe('live observation handoff', () => {
     expect(entry.key.startsWith('file_edit-')).toBe(true);
   });
 
-  it('writes nothing to the local queue for a remote worker', async () => {
-    spyOn(settings, 'loadFromFileOnce').mockReturnValue({ CLAUDE_MEM_HOOK_SPOOL_TRANSPORT: 'remote', CLAUDE_MEM_WORKER_URL: 'https://worker.example', CLAUDE_MEM_WORKER_INGEST_TOKEN: '' } as any);
-    spyOn(worker, 'workerHttpRequest').mockImplementation(async () => new Response('{}'));
-    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
-    await settleHookSpoolNudges();
-    expect(await new ObserverInputQueue().index()).toHaveLength(0);
+  describe('with a remote worker', () => {
+    const remote = (token: string) => spyOn(settings, 'loadFromFileOnce').mockReturnValue({ CLAUDE_MEM_HOOK_SPOOL_TRANSPORT: 'auto', CLAUDE_MEM_WORKER_URL: 'https://worker.example', CLAUDE_MEM_WORKER_INGEST_TOKEN: token } as any);
+    const observe = async () => {
+      sendLiveObserverEvent(entry, queueLiveObserverInput(entry));
+      await settleLiveObserverEvents();
+      return new ObserverInputQueue().index();
+    };
+    const entry = { kind: 'observation', enqueuedAtEpochMs: 1, payload: { contentSessionId: 's', platformSource: 'claude', toolName: 'Read', toolUseId: 't' } } as any;
+
+    it('keeps the input on disk until the worker acknowledges this exact event', async () => {
+      remote('token');
+      let queuedAtPost = 0;
+      spyOn(worker, 'workerHttpRequest').mockImplementation(async (_path, init) => {
+        queuedAtPost = (await new ObserverInputQueue().index()).length;
+        const sent = JSON.parse(String(init?.body)).entry;
+        return Response.json({ protocolVersion: 1, status: 'accepted', receipt: remoteHookSpoolReceipt(sent) });
+      });
+      expect(await observe()).toHaveLength(0);
+      expect(queuedAtPost).toBe(1);
+    });
+
+    it('keeps the input when the worker is away, busy, or answers for another event', async () => {
+      remote('token');
+      const post = spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
+      expect(await observe()).toHaveLength(1);
+      post.mockImplementation(async () => new Response('{}', { status: 503 }));
+      expect(await observe()).toHaveLength(1);
+      post.mockImplementation(async () => Response.json({ protocolVersion: 1, status: 'accepted', receipt: 'another-event' }));
+      expect(await observe()).toHaveLength(1);
+    });
+
+    it('keeps the input when no ingest token is set', async () => {
+      remote('');
+      const post = spyOn(worker, 'workerHttpRequest');
+      expect(await observe()).toHaveLength(1);
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('moves an input the worker can never take to corrupt/', async () => {
+      remote('token');
+      spyOn(worker, 'workerHttpRequest').mockImplementation(async () => new Response('{}', { status: 413 }));
+      expect(await observe()).toHaveLength(0);
+      expect(readdirSync(new ObserverInputQueue().corruptDirectory)).toHaveLength(1);
+    });
   });
 
   it('sends each tool field and summary text once, in the shape the worker route reads', async () => {

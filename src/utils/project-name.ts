@@ -5,6 +5,7 @@ import { execFileSync } from 'child_process';
 import { expandHome } from '../shared/expand-home.js';
 import { CLAUDE_CONFIG_DIR, USER_SETTINGS_PATH } from '../shared/paths.js';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../shared/SettingsDefaultsManager.js';
+import { knownClientCheckout } from '../shared/client-checkouts.js';
 import { logger } from './logger.js';
 import { detectWorktree, type WorktreeInfo } from './worktree.js';
 import { matchProjectEnvironment, parseProjectEnvironments, type ProjectEnvironment } from './project-environments.js';
@@ -379,6 +380,9 @@ export function getProjectContextWithRoot(
   }
 
   const expandedCwd = expandHome(cwd, platform);
+  // A folder on a remote client's machine: use the identity that client resolved.
+  const clientContext = knownClientCheckout(cwd);
+  if (clientContext && !existsSync(expandedCwd)) return { context: clientContext, repoRoot: null };
   // One git spawn per resolution: the toplevel both names the project and
   // anchors worktree detection. #3262 — detectWorktree stats `<dir>/.git`, which
   // only exists at the worktree root, so a session started in a subdirectory

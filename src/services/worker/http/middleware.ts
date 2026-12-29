@@ -21,6 +21,7 @@ import {
 } from './origin-policy.js';
 import { redactForLog } from '../../../utils/redaction.js';
 import { scanMediaFields } from '../../../shared/media-ingress.js';
+import { CLIENT_CHECKOUT_HEADER, rememberClientCheckout } from '../../../shared/client-checkouts.js';
 import { WORKER_JSON_BODY_LIMIT_BYTES } from '../../../shared/worker-http-limits.js';
 
 /**
@@ -42,6 +43,18 @@ export function refuseFraming(_req: Request, res: Response, next: NextFunction):
 export function createMiddleware(): RequestHandler[] {
   // First, so it covers both static UI mounts and every route after them.
   const middlewares: RequestHandler[] = [refuseFraming];
+
+  middlewares.push((req: Request, _res: Response, next: NextFunction) => {
+    const checkout = req.get(CLIENT_CHECKOUT_HEADER);
+    if (checkout) {
+      try {
+        rememberClientCheckout(checkout);
+      } catch (error) {
+        logger.warn('HTTP', 'Could not remember a client folder\'s project', {}, error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+    next();
+  });
 
   const parseJson = express.json({ limit: WORKER_JSON_BODY_LIMIT_BYTES });
   middlewares.push((req: Request, res: Response, next: NextFunction) => {

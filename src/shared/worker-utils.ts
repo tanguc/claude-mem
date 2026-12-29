@@ -31,6 +31,8 @@ import { reclaimGhostListeningPort } from "./port-reclaim.js";
 import { sanitizeEnv } from "../supervisor/env-sanitizer.js";
 import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
+import { CLIENT_CHECKOUT_HEADER, encodeClientCheckout, requestCwd } from "./client-checkouts.js";
+import { getProjectContext } from "../utils/project-name.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
 
 function readTimeoutEnv(
@@ -560,6 +562,24 @@ export function withWorkerAuth(init: RequestInit = {}, options: { readOnly?: boo
   return { ...init, headers };
 }
 
+const clientCheckoutHeaders = new Map<string, string | null>();
+
+/**
+ * With CLAUDE_MEM_WORKER_URL, the worker cannot see this machine's folders: a
+ * request that names one also carries the project it belongs to.
+ */
+function clientCheckoutHeaderFor(apiPath: string, body: string | undefined): Record<string, string> {
+  if (!getWorkerSettings().CLAUDE_MEM_WORKER_URL?.trim()) return {};
+  const cwd = requestCwd(apiPath, body);
+  if (!cwd) return {};
+  let header = clientCheckoutHeaders.get(cwd);
+  if (header === undefined) {
+    header = encodeClientCheckout(cwd, getProjectContext(cwd));
+    clientCheckoutHeaders.set(cwd, header);
+  }
+  return header ? { [CLIENT_CHECKOUT_HEADER]: header } : {};
+}
+
 export function workerHttpRequest(
   apiPath: string,
   options: {
@@ -578,10 +598,7 @@ export function workerHttpRequest(
   const method = options.method ?? 'GET';
 
   const url = buildWorkerUrl(apiPath);
-  const baseInit: RequestInit = { method };
-  if (options.headers) {
-    baseInit.headers = options.headers;
-  }
+  const baseInit: RequestInit = { method, headers: { ...options.headers, ...clientCheckoutHeaderFor(apiPath, options.body) } };
   if (options.body) {
     baseInit.body = options.body;
   }

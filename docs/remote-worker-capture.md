@@ -44,6 +44,14 @@ worker directly to the public internet.
 
 ## Delivery and failures
 
+Tool uses, file edits and summary requests are written to the client's
+`state/observer-queue/` before one live attempt (250 ms by default). The file is
+removed only when the worker acknowledges that exact event. When the attempt
+fails, the hook starts the uploader described below, which resends the queue
+oldest first for up to 30 seconds and stops at the first failure; the next hook
+tries again. The worker answers 503 when it could not store an event, so the
+client keeps it. Other events go through the hook spool:
+
 A write hook first persists an event in its client-local `state/hook-spool/`.
 HTTP delivery copies the normalized event and original enqueue timestamp into
 the worker's spool with an atomic, fsynced write. Only then does the worker return
@@ -85,6 +93,21 @@ An acknowledgement proves durable capture handoff, not observer success. Memory
 generation still requires a working provider. The observer's in-memory reducer
 and transcript-based recovery after a worker death are unchanged. Allow the
 processing queue to drain before an intentional upgrade or restart.
+
+## Project names
+
+A project is named from its folder: the git root, a worktree or a marker file.
+The worker cannot see a client's folders, so each client request that names one
+also carries the resolved project in `X-Claude-Mem-Checkout`. The worker keeps
+these in `state/client-checkouts.json` and uses them only for folders missing
+from its own disk.
+
+## Moving an existing database
+
+Copy the hidden marker files (`.cwd-remap-applied-v1`, `.cleanup-v12.4.3-applied`)
+together with `claude-mem.db`. Without them the worker repeats those one-time
+jobs at its first start: two full database copies, and a project remap based on
+folders it cannot see.
 
 ## Compatibility and acceptance
 

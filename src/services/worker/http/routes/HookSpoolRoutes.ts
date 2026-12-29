@@ -9,6 +9,9 @@ import { isLiveObserverEvent } from '../../../../shared/observer-work-policy.js'
 import { ingestHookSpoolEntry } from '../../hook-spool-drain.js';
 
 export class HookSpoolRoutes extends BaseRouteHandler {
+  /** Receipts of live events being stored right now. */
+  private readonly ingesting = new Set<string>();
+
   constructor(
     private readonly spool: HookSpool,
     private readonly consumedMarkers: () => HookSpoolConsumedMarkers,
@@ -50,16 +53,27 @@ export class HookSpoolRoutes extends BaseRouteHandler {
     }
     const entry = normalizeRemoteSpoolEntry(parsed.data.entry);
     if (isLiveObserverEvent(entry.kind)) {
-      // The existing authenticated endpoint remains wire-compatible. Keep a
-      // receipt, never the inference payload, so retries cannot buy it twice.
+      // The client keeps its copy until this answer and resends it otherwise,
+      // so accept only what ingest took. The receipt makes a resend harmless.
       const receipt = remoteHookSpoolReceipt(entry);
       const markers = this.consumedMarkers();
       if (!markers.isConsumed(receipt)) {
-        // Reserve synchronously before any await: concurrent redelivery and
-        // a crash after acceptance must not send this fragment again. Failed
-        // live capture is skipped; this receipt is not a recovery checkpoint.
-        markers.markConsumed(receipt, Date.now());
-        await ingestHookSpoolEntry(entry, () => {});
+        // Reserve synchronously before any await, so a concurrent resend
+        // neither ingests it twice nor is told it was stored too early.
+        if (this.ingesting.has(receipt)) {
+          res.status(503).json({ error: 'This event is still being stored; retry later' });
+          return;
+        }
+        this.ingesting.add(receipt);
+        try {
+          if (await ingestHookSpoolEntry(entry, () => {}) === false) {
+            res.status(503).json({ error: 'The worker could not store this event yet; retry later' });
+            return;
+          }
+          markers.markConsumed(receipt, Date.now());
+        } finally {
+          this.ingesting.delete(receipt);
+        }
       }
       res.status(202).json({ protocolVersion: REMOTE_SPOOL_PROTOCOL_VERSION, status: 'accepted', receipt });
       return;

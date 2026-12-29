@@ -229,6 +229,15 @@ export class ObserverInputQueue {
     return parsed;
   }
 
+  /** True when at least one input is queued (held inputs don't count). */
+  hasEntries(): boolean {
+    try {
+      return readdirSync(this.directory).some(isEntryFilename);
+    } catch {
+      return false;
+    }
+  }
+
   /** Remove an input whose result is stored or that ingest deliberately skipped. True when the file is gone. */
   remove(key: string): boolean {
     try {
@@ -426,7 +435,8 @@ export class ObserverInputQueue {
     }
   }
 
-  private async quarantine(key: string, reason: string): Promise<void> {
+  /** Move an input nobody can process to corrupt/. */
+  async quarantine(key: string, reason: string): Promise<void> {
     try {
       await mkdir(this.corruptDirectory, { recursive: true });
       await rename(this.pathFor(key), join(this.corruptDirectory, `${key}.json`));

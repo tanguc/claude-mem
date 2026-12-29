@@ -1,4 +1,4 @@
-import { HookSpool, remoteHookSpoolReceipt, type HookSpoolKind, type DurableHookSpoolKind, type HookSpoolPayloadByKind } from '../shared/hook-spool.js';
+import { HookSpool, type HookSpoolEntry, type HookSpoolKind, type DurableHookSpoolKind, type HookSpoolPayloadByKind } from '../shared/hook-spool.js';
 import { workerHttpRequest, getWorkerHost } from '../shared/worker-utils.js';
 import { resolveWorkerScriptPath } from '../shared/worker-utils.js';
 import { spawn } from 'child_process';
@@ -8,14 +8,18 @@ import { resolveDataDir } from '../shared/paths.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
 import { loadFromFileOnce } from '../shared/hook-settings.js';
 import { selectRuntime } from '../services/hooks/runtime-selector.js';
-import { REMOTE_SPOOL_PROTOCOL_VERSION, REMOTE_SPOOL_TIMEOUT_MS, REMOTE_SPOOL_REQUEST_TIMEOUT_MS, REMOTE_SPOOL_MAX_ENTRIES,
+import { REMOTE_SPOOL_TIMEOUT_MS, REMOTE_SPOOL_REQUEST_TIMEOUT_MS, REMOTE_SPOOL_MAX_ENTRIES,
   usesRemoteHookSpool, remoteHookSpoolToken } from '../shared/hook-spool-remote.js';
 import { logger } from '../utils/logger.js';
 import { isLiveObserverEvent } from '../shared/observer-work-policy.js';
+import { ObserverInputQueue } from '../shared/observer-input-queue.js';
+import { postRemoteSpoolEntry } from './remote-spool-post.js';
 import { queueLiveObserverInput, sendLiveObserverEvent, settleLiveObserverEvents } from './live-observer-event.js';
 import { normalizePlatformSource } from '../shared/platform-source.js';
 
 export const SPOOL_NUDGE_TIMEOUT_MS = 250;
+/** How long one detached uploader keeps resending queued observer inputs. */
+const REMOTE_OBSERVER_UPLOAD_BUDGET_MS = 30_000;
 
 const nudgesInFlight = new Set<Promise<void>>();
 let pendingNudge: Promise<void> | null = null;
@@ -47,30 +51,7 @@ export async function uploadRemoteHookSpool(): Promise<void> {
       if (isLiveObserverEvent(entry.kind)) return true;
       attempted++;
       try {
-        const response = await workerHttpRequest('/api/spool/ingest', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ protocolVersion: REMOTE_SPOOL_PROTOCOL_VERSION, entry }),
-          timeoutMs: REMOTE_SPOOL_REQUEST_TIMEOUT_MS,
-          idleTimeoutMs: REMOTE_SPOOL_REQUEST_TIMEOUT_MS,
-        });
-        if (!response.ok) {
-          let rejection: unknown;
-          try { rejection = await response.json(); } catch {}
-          if (response.status === 413 || (response.status === 400 && rejection !== null
-            && typeof rejection === 'object' && (rejection as Record<string, unknown>).code === 'INVALID_SPOOL_ENTRY')) {
-            logger.error('HOOK', 'Remote worker rejected a capture event; preserving it in corrupt/ and continuing', { status: response.status });
-            return 'rejected';
-          }
-          throw new Error(`Remote spool ingestion returned HTTP ${response.status}`);
-        }
-        const ack: unknown = await response.json();
-        if (ack === null || typeof ack !== 'object'
-          || (ack as Record<string, unknown>).protocolVersion !== REMOTE_SPOOL_PROTOCOL_VERSION
-          || (ack as Record<string, unknown>).status !== 'accepted'
-          || (ack as Record<string, unknown>).receipt !== remoteHookSpoolReceipt(entry)) {
-          throw new Error('Remote worker did not acknowledge the exact spool event');
-        }
+        if (await postRemoteSpoolEntry(entry, token, REMOTE_SPOOL_REQUEST_TIMEOUT_MS) === 'rejected') return 'rejected';
         return true;
       } catch (error: unknown) {
         failed = true;
@@ -80,6 +61,33 @@ export async function uploadRemoteHookSpool(): Promise<void> {
         return false;
       }
   }, undefined, { shouldContinue: canContinue, verifyUnchanged: true, maxEntries: REMOTE_SPOOL_MAX_ENTRIES });
+  if (!failed) await uploadQueuedObserverInputs(token);
+}
+
+/**
+ * Resends the observer inputs whose live handoff failed, oldest first. This
+ * runs in the detached uploader, so no hook waits for it. The first failure
+ * ends the pass: the worker is away again, and the next hook retries.
+ */
+async function uploadQueuedObserverInputs(token: string): Promise<void> {
+  const queue = new ObserverInputQueue();
+  const deadline = Date.now() + REMOTE_OBSERVER_UPLOAD_BUDGET_MS;
+  for (const { key } of await queue.index()) {
+    if (Date.now() >= deadline) return;
+    // Null when another hook or uploader delivered it meanwhile.
+    const queued = queue.read(key);
+    if (!queued) continue;
+    const entry = { kind: queued.kind, payload: queued.payload, enqueuedAtEpochMs: queued.enqueuedAtEpochMs } as unknown as HookSpoolEntry;
+    try {
+      if (await postRemoteSpoolEntry(entry, token, REMOTE_SPOOL_REQUEST_TIMEOUT_MS) === 'accepted') queue.remove(key);
+      else await queue.quarantine(key, 'rejected by the remote worker');
+    } catch (error: unknown) {
+      logger.warn('HOOK', 'Remote observer input remains queued locally; the next hook retries delivery', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+  }
 }
 
 function scheduleRemoteHookSpoolUpload(): Promise<void> {
@@ -208,7 +216,7 @@ export async function settleHookSpoolNudges(): Promise<void> {
   if (!pendingNudge && !remoteUploadRequested && selectRuntime() === 'worker') {
     const settings = loadFromFileOnce();
     if (usesRemoteHookSpool(getWorkerHost(), settings.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, settings.CLAUDE_MEM_WORKER_URL)
-      && new HookSpool().hasEntries()) {
+      && (new HookSpool().hasEntries() || new ObserverInputQueue().hasEntries())) {
       void nudgeWorkerToDrainHookSpool();
     }
   }
